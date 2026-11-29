@@ -32,7 +32,12 @@ const DEFAULT_BASE_URL = "https://api.fetchbrain.com";
 const DEFAULT_TIMEOUT = 1500;
 const REPORT_RUN_TIMEOUT = 3000; // End-of-run report: waits at most this long, never blocks shutdown
 const DEFAULT_LEARN_TIMEOUT = 5000; // Longer timeout for batch learn operations
-const BULK_RECALL_TIMEOUT = 3000; // Enqueue-time pre-recall is off the per-request hot path: favor reliability over fast-fail
+// Enqueue-time pre-recall is off the per-request hot path: favor reliability
+// over fast-fail. 10 s, not 3 s: the timeout is wall-clock and includes the time
+// this process takes to read the reply. 2026-11-29 real-SDK load test (one run
+// per core): the slice in flight when the crawl starts missed 3 s in every run
+// while the server answered in ~60 ms; at 10 s all 32 runs recalled every URL.
+export const BULK_RECALL_TIMEOUT = 10_000;
 // API's MAX_ITEMS_PER_REQUEST is 100, but API versions before the high-volume fix
 // fail a recall with 97+ unknown items (database variable limit). 90 works on both,
 // so this SDK is safe whichever side deploys first.
@@ -49,6 +54,8 @@ const MAX_LEARN_DATA_BYTES = 100 * 1024; // API's per-entry cap (JSON length of 
  * also stop learns the API would accept. Only 5xx, network errors and timeouts
  * are outages.
  */
+type BreakerOutcome = { outage: boolean; success: boolean };
+
 function isOutage(error: unknown): boolean {
   return !(error instanceof ApiError && error.status >= 400 && error.status < 500);
 }
@@ -326,6 +333,11 @@ export class FetchBrainClient {
       chunks.push(requests.slice(start, start + MAX_BULK_ITEMS));
     }
     const chunkResults: RecallResult[][] = new Array(chunks.length);
+    // The chunks of one bulk recall run in parallel and fail together (one slow
+    // moment, one blocked event loop), so they count as ONE breaker outcome. Per
+    // chunk, a single slice's 5 timeouts opened the 3-failure breaker at once
+    // and switched FetchBrain off for 30 s (2026-11-29 real-SDK load test).
+    const outcome: BreakerOutcome = { outage: false, success: false };
     let next = 0;
     const worker = async () => {
       while (next < chunks.length) {
@@ -337,7 +349,7 @@ export class FetchBrainClient {
         }
         try {
           const items = chunk.map((request, i) => ({ ref: String(i), request }));
-          const resultMap = await this.executeBatchQuery(items, BULK_RECALL_TIMEOUT);
+          const resultMap = await this.executeBatchQuery(items, BULK_RECALL_TIMEOUT, outcome);
           chunkResults[idx] = items.map((i) => resultMap.get(i.ref) ?? { known: false });
         } catch {
           chunkResults[idx] = chunk.map(() => ({ known: false, fallback: true }));
@@ -347,6 +359,8 @@ export class FetchBrainClient {
     await Promise.all(
       Array.from({ length: Math.min(BULK_RECALL_CONCURRENCY, chunks.length) }, worker),
     );
+    if (outcome.outage) this.circuitBreaker.recordFailure();
+    else if (outcome.success) this.circuitBreaker.recordSuccess();
     return chunkResults.flat();
   }
 
@@ -480,6 +494,8 @@ export class FetchBrainClient {
   private async executeBatchQuery(
     items: { ref: string; request: RawRequest }[],
     timeout?: number,
+    // When given, the caller records one breaker outcome for many calls.
+    outcome?: BreakerOutcome,
   ): Promise<Map<string, RecallResult>> {
     const results = new Map<string, RecallResult>();
 
@@ -503,7 +519,8 @@ export class FetchBrainClient {
         timeout,
       );
 
-      this.circuitBreaker.recordSuccess();
+      if (outcome) outcome.success = true;
+      else this.circuitBreaker.recordSuccess();
 
       // Index known items by ref
       for (const item of response.known) {
@@ -517,8 +534,9 @@ export class FetchBrainClient {
 
       return results;
     } catch (error) {
-      if (isOutage(error)) this.circuitBreaker.recordFailure();
-      else this.noteRefusal(error);
+      if (!isOutage(error)) this.noteRefusal(error);
+      else if (outcome) outcome.outage = true;
+      else this.circuitBreaker.recordFailure();
       throw error;
     }
   }
@@ -685,6 +703,24 @@ export class FetchBrainClient {
       () => controller.abort(),
       timeout ?? this.config.timeout,
     );
+    // The timeout must also bound reading the BODY, without trusting the HTTP
+    // stack to reject a body read on abort. 2026-11-29 real-SDK load test: 40
+    // warm runs on one 16-core host (Node 22, Crawlee 3.18) got status 200 for
+    // a pre-recall slice, the body never arrived, the abort fired and
+    // response.json() still never settled: every run hung forever at 2,000 of
+    // 3,000 requests. A crawl must never hang because of FetchBrain.
+    const aborted = new Promise<never>((_, reject) => {
+      const fail = () => reject(new DOMException("FetchBrain request timed out", "AbortError"));
+      if (controller.signal.aborted) fail();
+      else controller.signal.addEventListener("abort", fail, { once: true });
+    });
+    aborted.catch(() => {}); // never an unhandled rejection when the body wins
+    const readBody = <B>(response: Response, read: (r: Response) => Promise<B>): Promise<B> =>
+      Promise.race([read(response), aborted]).catch((err) => {
+        // Release the stalled connection (best effort) before giving up.
+        response.body?.cancel().catch(() => {});
+        throw err;
+      });
 
     // Build context headers
     const contextHeaders: Record<string, string> = {
@@ -728,7 +764,7 @@ export class FetchBrainClient {
         let serverError: string | undefined;
         let code: string | undefined;
         try {
-          const errBody = (await response.json()) as {
+          const errBody = (await readBody(response, (r) => r.json())) as {
             error?: unknown;
             code?: unknown;
             details?: { code?: unknown };
@@ -748,7 +784,7 @@ export class FetchBrainClient {
         );
       }
 
-      return (await response.json()) as T;
+      return (await readBody(response, (r) => r.json())) as T;
     } finally {
       clearTimeout(timeoutId);
     }
