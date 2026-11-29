@@ -103,11 +103,11 @@ describe("ask wire contract", () => {
 
   it("forwards model in the ask body, and omits it when unset", async () => {
     const client = new FetchBrainClient({ apiKey: "fb_test_123" });
-    await client.ask("blue widgets", { answer: true, model: "kimi-k2.5" });
+    await client.ask("blue widgets", { answer: true, model: "glm-5.3" });
     const withModel = JSON.parse(
       (fetchMock.mock.calls[0][1] as RequestInit).body as string,
     );
-    expect(withModel.model).toBe("kimi-k2.5");
+    expect(withModel.model).toBe("glm-5.3");
 
     await client.ask("blue widgets", { answer: true });
     const withoutModel = JSON.parse(
@@ -124,16 +124,23 @@ describe("ask wire contract", () => {
           sources: [],
           status: "ok",
           answer: "…",
-          model: "llama-3.3-70b",
+          model: "gemma-4-26b",
+          credits: 1,
+          fallback: "busy",
         }),
         { status: 200 },
       ),
     );
     const res = await client.ask("blue widgets", {
       answer: true,
-      model: "kimi-k2.5",
+      model: "glm-5.3",
     });
-    expect(res.model).toBe("llama-3.3-70b");
+    expect(res.model).toBe("gemma-4-26b");
+    // Typed fields: the credits billed and why the default model answered.
+    const credits: number | undefined = res.credits;
+    const fallback: "busy" | "unavailable" | undefined = res.fallback;
+    expect(credits).toBe(1);
+    expect(fallback).toBe("busy");
   });
 
   it("surfaces a 4xx as rejected (with the server's error) WITHOUT tripping the circuit breaker", async () => {
