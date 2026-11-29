@@ -52,6 +52,21 @@ const MAX_LEARN_DATA_BYTES = 100 * 1024; // API's per-entry cap (JSON length of 
 function isOutage(error: unknown): boolean {
   return !(error instanceof ApiError && error.status >= 400 && error.status < 500);
 }
+/**
+ * Wait before the single learn retry: honor the API's Retry-After (capped so
+ * a learn slot is not held long), else ~1 s. Equal jitter (half fixed, half
+ * random) spreads the retries of concurrent learns that failed together.
+ */
+const LEARN_RETRY_BASE_MS = 1000;
+const LEARN_RETRY_MAX_MS = 5000;
+export function learnRetryDelayMs(error: unknown, random: () => number = Math.random): number {
+  const hinted = error instanceof ApiError && error.retryAfterSec !== undefined
+    ? error.retryAfterSec * 1000
+    : LEARN_RETRY_BASE_MS;
+  const base = Math.min(Math.max(hinted, 0), LEARN_RETRY_MAX_MS);
+  return base / 2 + random() * (base / 2);
+}
+
 // Ask searches memory and, with `answer: true`, generates an answer: that takes
 // 7-46s against the real API, so the default leaves room. Override with the
 // `askTimeout` option or a per-call `timeout`.
@@ -535,14 +550,7 @@ export class FetchBrainClient {
     }
 
     try {
-      const response = await this.makeRequest<LearnResponse>(
-        "/v1/learn",
-        {
-          method: "POST",
-          body: JSON.stringify(request),
-        },
-        DEFAULT_LEARN_TIMEOUT,
-      );
+      const response = await this.sendLearnWithRetry(request);
 
       this.circuitBreaker.recordSuccess();
       try {
@@ -578,6 +586,30 @@ export class FetchBrainClient {
       }
       this.circuitBreaker.recordFailure();
       throw error;
+    }
+  }
+
+  /**
+   * POST one learn batch, retrying once after a jittered wait on a timeout,
+   * network error or 5xx. Learns run off the crawl's hot path, so a short
+   * stall is not an outage: in the 2026-11-28 load test one storage shard
+   * paused for ~5 s, the ~3 learns a run keeps in flight all timed out
+   * together, and that opened the breaker shared with recall. Only a batch
+   * that fails twice reaches executeBatchLearn's breaker accounting.
+   */
+  private async sendLearnWithRetry(request: LearnRequest): Promise<LearnResponse> {
+    const send = () =>
+      this.makeRequest<LearnResponse>(
+        "/v1/learn",
+        { method: "POST", body: JSON.stringify(request) },
+        DEFAULT_LEARN_TIMEOUT,
+      );
+    try {
+      return await send();
+    } catch (error) {
+      if (!isOutage(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, learnRetryDelayMs(error)));
+      return send();
     }
   }
 
