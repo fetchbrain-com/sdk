@@ -36,6 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every call after about 1ms.
 - When the ask circuit breaker opens, its warning now says it is the Ask breaker and that
   recall and learn are unaffected.
+- A crawl can no longer hang on a FetchBrain response whose body never arrives: the
+  request timeout now also covers reading the body, and the request falls back.
+- Pre-recall of large request lists waits up to 10 s per slice (was 3 s), and one slow
+  slice counts as a single failure, so it no longer pauses recall for 30 s at crawl start.
+- A learn batch that times out or hits a server error is retried once after a short,
+  jittered wait (honoring `Retry-After`) before it counts as a failure.
 
 ## [0.9.0] - 2026-11-24
 
