@@ -1,5 +1,5 @@
 /**
- * Direct measurement of analytics-caused event-loop blocking (ruling R27).
+ * Direct measurement of analytics-caused event-loop blocking.
  *
  * The crawl-level event-loop lag delta cannot resolve the 1 ms budget (an A/A run of
  * identical crawls drifted by +4.75 ms), so the gate times every synchronous

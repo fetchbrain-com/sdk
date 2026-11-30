@@ -1,4 +1,3 @@
-// Consumed by the analytics collector (later Phase 1 tasks); exported ahead of its first importer.
 
 /**
  * Generalize URL path to a pattern (remove IDs, keep structure)

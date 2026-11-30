@@ -381,7 +381,7 @@ export function getCurrentContext(): RequestContext | undefined {
   return asyncContext.getStore();
 }
 
-/** The per-run analytics config, or null after ~2 s / on any failure. Never throws. */
+/** The per-run analytics config, or null after the short config wait / on any failure. Never throws. */
 async function fetchAnalyticsConfig(client: FetchBrainClient) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<null>((resolve) => {
@@ -1417,12 +1417,12 @@ export class FetchBrain {
         let analyticsQueue: AnalyticsQueue | undefined;
         // Same buyer hash as on events; undefined when analytics is inert or an input is missing.
         let reportClient: string | undefined;
-        // Added to the run report only when the collector was active; 7b adds more keys here.
+        // Added to the run report only when the collector was active.
         let reportAnalytics: NonNullable<RunReport["analytics"]> | undefined;
         if (analyticsOn) {
           try {
             // Config and module load in parallel; the config wait is bounded so a slow
-            // or hanging API never delays the crawl by more than ~2 s.
+            // or hanging API never delays the crawl by more than ANALYTICS_CONFIG_TIMEOUT_MS.
             const [mod, cfg] = await Promise.all([loadCollector(), fetchAnalyticsConfig(client)]);
             // enabled:false (server-side): analytics is inert for this run.
             if (mod && cfg?.enabled !== false) {

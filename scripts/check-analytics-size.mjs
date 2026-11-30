@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Bundle-size gate for the lazily loaded analytics code (spec §7b: ≤15 KB gzipped).
+// Bundle-size gate for the lazily loaded analytics code (budget: ≤15 KB gzipped).
 //
 // Run after `npm run build` (`npm run size:analytics` does both). It reads the ESM
 // build, finds the chunk(s) that dist/index.mjs loads with a dynamic `import()`,

@@ -1,5 +1,5 @@
 /**
- * Analytics performance gate (spec §7b). `npm run bench:analytics`.
+ * Analytics performance gate. `npm run bench:analytics`.
  *
  * What it does
  *  - Starts a fixture site and a FetchBrain API mock in a separate child process
@@ -20,21 +20,21 @@
  *
  * Measures (per crawl, inside the worker)
  *  - throughput: requests / (last handler end - first handler start). The run-start
- *    wait for /v1/analytics/config (bounded at ~2 s) is reported as `start ms`, not
+ *    wait for /v1/analytics/config (bounded at 500 ms) is reported as `start ms`, not
  *    counted in throughput.
  *  - p99 handler time: the bench wraps the handler FetchBrain installed, so the time
  *    includes everything the SDK (and analytics) does on the request path.
  *  - event-loop lag: perf_hooks.monitorEventLoopDelay (5 ms resolution) p99,
- *    enabled from the first to the last request. INFORMATIONAL only (ruling R27): the
+ *    enabled from the first to the last request. INFORMATIONAL only: the
  *    crawl's own synchronous work (Crawlee + SDK, not GC: ~1 pause ≥25 ms per crawl)
  *    puts its p99 at ~30-35 ms with a run-to-run spread far above 1 ms (an A/A run
  *    drifted +4.75 ms), so it cannot resolve the budget. The off arm's min-max spread
  *    is printed next to it as this run's noise floor.
- *  - analytics blocking (gated, ruling R27): bench/analytics-blocking.ts times every
+ *  - analytics blocking (gated): bench/analytics-blocking.ts times every
  *    synchronous analytics block directly in its own process: hot path per request
  *    (p99 ≤ 0.5 ms), flush preparation of a full 250-event batch, the retry path and
  *    run end (each p99 ≤ 1 ms, the event-loop budget).
- *  - extra memory (the §7b "≤5 MB RSS" line): live memory, i.e. heapUsed + external
+ *  - extra memory (the "≤5 MB RSS" budget): live memory, i.e. heapUsed + external
  *    read right after a forced GC at 25/50/75% of the requests (highest of the
  *    three) minus the same before run(). This is the gated number. Raw RSS cannot
  *    resolve 5 MB here: in an A/A run (off vs off, 50k requests, 3 crawls each) the
@@ -54,9 +54,8 @@
  *  - BENCH_AA=1 replaces "on" with a second "off" arm (and drops chaos/browser
  *    arms): an A/A run that shows how far identical crawls drift under this method.
  *
- * Budgets (§7b, never loosen): throughput -2%, p99 handler +0.5 ms, event-loop
- * blocking ≤1 ms (direct, see above), extra memory +5 MB (post-GC live memory, ruling
- * R29), run-end +2 s, 0 crawl errors in every arm. Any miss exits 1.
+ * Budgets (never loosen): throughput -2%, p99 handler +0.5 ms, event-loop
+ * blocking ≤1 ms (direct, see above), extra memory +5 MB (post-GC live memory), run-end +2 s, 0 crawl errors in every arm. Any miss exits 1.
  *
  * Env: BENCH_REQUESTS (default 50000), BENCH_BROWSER_REQUESTS (5000), BENCH_REPS (5),
  * BENCH_BROWSER_REPS (= BENCH_REPS), BENCH_CHAOS_REPS (3), BENCH_AA=1, SKIP_BROWSER_BENCH=1, BENCH_NO_GATE=1 (print only; for
@@ -535,7 +534,7 @@ async function main(): Promise<void> {
     console.log(`\n${gate ? "FAIL" : "Budget misses (gate off: BENCH_NO_GATE=1)"}:\n  ${failures.join("\n  ")}`);
     if (gate) process.exit(1);
   } else {
-    console.log("\nAll §7b budgets met.");
+    console.log("\nAll analytics budgets met.");
   }
 }
 

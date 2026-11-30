@@ -1,4 +1,4 @@
-# Analytics performance gate (spec §7b): `npm run bench:analytics`.
+# Analytics performance gate: `npm run bench:analytics`.
 # Kept out of ci.yml on purpose: publish.yml calls ci.yml, and this ~20-35 min bench
 # must not gate npm releases. It runs on PRs that touch the analytics path, nightly,
 # and on demand.
