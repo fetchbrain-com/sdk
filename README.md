@@ -452,6 +452,13 @@ console.log(res.fallback); // "busy" | "unavailable" when the default answered i
 If the model you picked is busy or unavailable, the default model answers
 instead and `fallback` says why; you're charged the default's credits.
 
+With `model: "byok"` (your own linked model), FetchBrain never answers with
+its own models. If your provider fails, you get the `sources` without an
+`answer`, `fallback: "provider_error"`, and a `code`: `BYOK_KEY_INVALID`
+(update your key), `BYOK_PROVIDER_BUSY` (rate-limited) or
+`BYOK_PROVIDER_FAILED`. The ask still costs 1 credit. Your question and the
+matching sources are sent to your provider under your agreement with them.
+
 An answer can take tens of seconds, so `ask()` waits up to 60s by default.
 Change that for every call with the `askTimeout` option, or for one call
 with `timeout` (ms), which wins over `askTimeout`. Both accept 1 to 2147483647 ms
