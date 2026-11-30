@@ -9,6 +9,68 @@ import {
 } from "./client";
 import { createLogger } from "./logger";
 import { getPlatformBuildId } from "./native-context";
+import type { AnalyticsQueue, Collector } from "./analytics/collector";
+
+type CollectorModule = typeof import("./analytics/collector");
+let collectorModule: Promise<CollectorModule | undefined> | undefined;
+/**
+ * Analytics code is loaded only when `analytics.enabled`: one cached dynamic
+ * import. A failed load disables analytics for that run and is retried next run.
+ */
+function loadCollector(): Promise<CollectorModule | undefined> {
+  return (collectorModule ??= import("./analytics/collector").catch(() => {
+    collectorModule = undefined;
+    return undefined;
+  }));
+}
+
+/** One crawl attempt's analytics state (keyed by its crawling context, fresh per attempt). */
+interface Attempt {
+  navStart?: number;
+  navMs?: number;
+  statusCode?: number;
+  bytes?: number;
+  handlerMs?: number;
+  recallMs?: number;
+  /** This attempt failed (errorHandler/failedRequestHandler ran): a late handler success must not count. */
+  failed?: boolean;
+  /** This attempt's block is already in the per-request blocked count. */
+  blockCounted?: boolean;
+  /** The request's `request` event was emitted from this attempt. */
+  emitted?: boolean;
+}
+
+type AnalyticsRequest = { id?: string; uniqueKey?: string; url: string; label?: unknown; retryCount?: number };
+
+// Requests tracked for blocked attempts across retries (entries leave at the final outcome).
+const MAX_BLOCKED_TRACKED = 10_000;
+
+const msSince = (t0: number) => Math.round(performance.now() - t0);
+
+/** Status code of an HTTP-crawler response (`statusCode`) or a browser response (`status()`). */
+function statusFrom(response: unknown): number | undefined {
+  const r = response as { statusCode?: unknown; status?: unknown } | undefined;
+  if (!r) return undefined;
+  if (typeof r.statusCode === "number") return r.statusCode;
+  if (typeof r.status === "function") {
+    const s: unknown = (r.status as () => unknown).call(r);
+    return typeof s === "number" ? s : undefined;
+  }
+  return undefined;
+}
+
+/** Response size: the body the HTTP crawlers parsed, else undefined. */
+function bodyBytes(context: Record<string, unknown>): number | undefined {
+  const body = context.body;
+  if (Buffer.isBuffer(body) || typeof body === "string") return body.length;
+  return undefined;
+}
+
+function headerBytes(response: unknown): number | undefined {
+  const headers = (response as { headers?: Record<string, unknown> } | undefined)?.headers;
+  const len = headers && typeof headers === "object" ? Number(headers["content-length"]) : NaN;
+  return Number.isFinite(len) && len >= 0 ? len : undefined;
+}
 
 /**
  * Async context for tracking current request
@@ -467,6 +529,87 @@ export class FetchBrain {
     // Labels that bypass FetchBrain entirely (no recall/learn/brain).
     const skipLabels = config.skipLabels && config.skipLabels.length ? new Set(config.skipLabels) : undefined;
 
+    // Analytics: hooks and wrappers exist only when enabled; the collector is set
+    // per run(). Every analytics call on the request path is synchronous and
+    // guarded: it never awaits, throws into, retries or slows a request.
+    const analyticsOn = config.analytics?.enabled === true;
+    if (analyticsOn) void loadCollector(); // warm the lazy import; run() awaits it
+    let collector: Collector | undefined;
+    const attempts = new WeakMap<object, Attempt>();
+    const blockedByRequest = new Map<string, number>();
+    const attemptOf = (ctx: object): Attempt => {
+      let a = attempts.get(ctx);
+      if (!a) {
+        a = {};
+        attempts.set(ctx, a);
+      }
+      return a;
+    };
+    const requestKey = (r: AnalyticsRequest) => String(r.id ?? r.uniqueKey ?? r.url);
+    /** Emit the request's one `request` event, at its final outcome. */
+    const emitRequest = (
+      c: Collector,
+      ctx: { request: AnalyticsRequest },
+      a: Attempt,
+      outcome: "scraped" | "recalled" | "bypassed" | "failed" | "blocked",
+      blockType?: string,
+    ) => {
+      if (a.emitted) return;
+      a.emitted = true;
+      const request = ctx.request;
+      const key = requestKey(request);
+      const blockedAttempts = blockedByRequest.get(key) ?? 0;
+      if (blockedAttempts) blockedByRequest.delete(key);
+      c.request({
+        label: reportLabel(request.label),
+        outcome,
+        retries: typeof request.retryCount === "number" ? request.retryCount : 0,
+        url: request.url,
+        statusCode: a.statusCode,
+        navMs: a.navMs,
+        handlerMs: a.handlerMs,
+        recallMs: a.recallMs,
+        bytes: a.bytes,
+        blockType,
+        blockedAttempts,
+      });
+    };
+    /** A handler-path final outcome (scraped / recalled / bypassed). */
+    const recordSuccess = (
+      context: RequestHandlerContext,
+      outcome: "scraped" | "recalled" | "bypassed",
+      handlerMs: number | undefined,
+      recallMs: number | undefined,
+    ) => {
+      const c = collector;
+      if (!c) return;
+      try {
+        const a = attemptOf(context);
+        if (a.failed) return; // Crawlee already failed this attempt (e.g. handler timeout)
+        a.handlerMs = handlerMs;
+        a.recallMs = recallMs;
+        a.bytes = bodyBytes(context) ?? a.bytes;
+        emitRequest(c, context as unknown as { request: AnalyticsRequest }, a, outcome);
+      } catch (analyticsErr) {
+        logger.debug(`Analytics skipped: ${analyticsErr}`);
+      }
+    };
+    /** A failed attempt: count it as blocked once if the block rule matches. Returns the block type. */
+    const noteFailure = (c: Collector, ctx: Record<string, unknown>, err: unknown): { a: Attempt; blockType?: string } => {
+      const a = attemptOf(ctx);
+      a.failed = true;
+      a.statusCode ??= statusFrom(ctx.response);
+      const message = err instanceof Error ? err.message : typeof err === "string" ? err : undefined;
+      const blockType = c.blockType(a.statusCode, message);
+      if (blockType && !a.blockCounted) {
+        a.blockCounted = true;
+        const key = requestKey(ctx.request as AnalyticsRequest);
+        const n = blockedByRequest.get(key);
+        if (n !== undefined || blockedByRequest.size < MAX_BLOCKED_TRACKED) blockedByRequest.set(key, (n ?? 0) + 1);
+      }
+      return { a, blockType };
+    };
+
     // Create wrapped handler
     const wrappedHandler = async (context: RequestHandlerContext) => {
       crawlStarted = true;
@@ -485,7 +628,9 @@ export class FetchBrain {
         if (config.debug) {
           logger.debug(`Bypassing FetchBrain for [${label || "default"}]${urlSuffix(logUrlFor(buildRawRequest(request as Record<string, unknown>), config.logUrl))}`);
         }
+        const b0 = analyticsOn ? performance.now() : 0;
         await originalHandler.call(crawler, context);
+        if (analyticsOn) recordSuccess(context, "bypassed", msSince(b0), undefined);
         return;
       }
 
@@ -507,6 +652,9 @@ export class FetchBrain {
       // was read (dataset write error, handler timeout), the catch puts it back so a
       // Crawlee retry serves it without a fallback recall.
       let consumedStash: LearnedData | undefined;
+      // Analytics timings for this attempt (set only when analytics is on).
+      let recallMs: number | undefined;
+      let handlerMs: number | undefined;
 
       try {
         // 1. Check if FetchBrain "knows" this URL. An enqueue-time pre-recall marker
@@ -524,7 +672,9 @@ export class FetchBrain {
             consumedStash = stashedData;
             aiResult = { known: true, data: stashedData };
           } else {
+            const r0 = analyticsOn ? performance.now() : 0;
             aiResult = await client.recall(rawRequest);
+            if (analyticsOn) recallMs = msSince(r0);
           }
         } else if (preRecalled) {
           aiResult = preRecalled; // pre-checked and unknown — no second recall
@@ -533,7 +683,9 @@ export class FetchBrain {
           // and its data is learned; learn reports what memory already knew.
           aiResult = { known: false };
         } else {
+          const r0 = analyticsOn ? performance.now() : 0;
           aiResult = await client.recall(rawRequest);
+          if (analyticsOn) recallMs = msSince(r0);
         }
 
         // A request we marked skipNavigation at enqueue never fetched. If its
@@ -642,6 +794,7 @@ export class FetchBrain {
             logger.debug(`Run stats skipped: ${countErr}`);
           }
           await fireOnRecalled(aiResult.data);
+          if (analyticsOn) recordSuccess(context, "recalled", undefined, recallMs);
           return;
         }
 
@@ -686,6 +839,7 @@ export class FetchBrain {
           items: learnItems,
         };
 
+        const h0 = analyticsOn ? performance.now() : 0;
         try {
           await asyncContext.run(requestContext, async () => {
             await originalHandler.call(crawler, context);
@@ -693,6 +847,8 @@ export class FetchBrain {
         } catch (handlerErr) {
           if (counts) counts.failed++;
           throw handlerErr;
+        } finally {
+          if (analyticsOn) handlerMs = msSince(h0);
         }
 
         // Once per request, and only once its handler succeeded: a retry never
@@ -706,6 +862,7 @@ export class FetchBrain {
         } catch (countErr) {
           logger.debug(`Run stats skipped: ${countErr}`);
         }
+        if (analyticsOn) recordSuccess(context, "scraped", handlerMs, recallMs);
 
         // A page we would have learned from that pushed nothing counts as empty.
         if (
@@ -744,6 +901,16 @@ export class FetchBrain {
         if (consumedStash) {
           stashSet(stashKey(rawRequest), consumedStash);
         }
+        // Keep this attempt's timings for its failure event (emitted at the final outcome).
+        if (analyticsOn && collector) {
+          try {
+            const a = attemptOf(context);
+            a.handlerMs = handlerMs;
+            a.recallMs = recallMs;
+          } catch {
+            // analytics never affects the request
+          }
+        }
         throw err; // Re-throw original error
       } finally {
         // Clear scrape context
@@ -755,6 +922,68 @@ export class FetchBrain {
     const crawlerAny = crawler as any;
     crawlerAny[handlerKey!] = wrappedHandler;
     logger.debug(`Wrapped ${handlerKey}`);
+
+    if (analyticsOn) {
+      // Navigation timing: our pre hook runs last (just before the fetch), our post
+      // hook first (right after it). New arrays: never mutate the caller's.
+      const preNav = (ctx: Record<string, unknown>) => {
+        if (!collector) return;
+        try {
+          attemptOf(ctx).navStart = performance.now();
+        } catch {
+          // analytics never affects the request
+        }
+      };
+      const postNav = (ctx: Record<string, unknown>) => {
+        if (!collector) return;
+        try {
+          const a = attemptOf(ctx);
+          if (a.navStart !== undefined) a.navMs = msSince(a.navStart);
+          a.statusCode = statusFrom(ctx.response);
+          a.bytes = headerBytes(ctx.response);
+        } catch {
+          // analytics never affects the request
+        }
+      };
+      if (Array.isArray(crawlerAny.preNavigationHooks)) {
+        crawlerAny.preNavigationHooks = [...crawlerAny.preNavigationHooks, preNav];
+      }
+      if (Array.isArray(crawlerAny.postNavigationHooks)) {
+        crawlerAny.postNavigationHooks = [postNav, ...crawlerAny.postNavigationHooks];
+      }
+
+      // errorHandler runs on every failed attempt that will be retried: count blocks.
+      // The developer's handler (if any) is called with the same args and its
+      // result or throw passes through unchanged.
+      const userErrorHandler = crawlerAny.errorHandler;
+      crawlerAny.errorHandler = function (this: unknown, ...args: unknown[]) {
+        const c = collector;
+        if (c) {
+          try {
+            noteFailure(c, args[0] as Record<string, unknown>, args[1]);
+          } catch (analyticsErr) {
+            logger.debug(`Analytics skipped: ${analyticsErr}`);
+          }
+        }
+        return typeof userErrorHandler === "function" ? userErrorHandler.apply(this, args) : undefined;
+      };
+
+      // failedRequestHandler runs once, at a request's final failure.
+      const userFailedHandler = crawlerAny.failedRequestHandler;
+      crawlerAny.failedRequestHandler = function (this: unknown, ...args: unknown[]) {
+        const c = collector;
+        if (c) {
+          try {
+            const ctx = args[0] as Record<string, unknown>;
+            const { a, blockType } = noteFailure(c, ctx, args[1]);
+            emitRequest(c, ctx as unknown as { request: AnalyticsRequest }, a, blockType ? "blocked" : "failed", blockType);
+          } catch (analyticsErr) {
+            logger.debug(`Analytics skipped: ${analyticsErr}`);
+          }
+        }
+        return typeof userFailedHandler === "function" ? userFailedHandler.apply(this, args) : undefined;
+      };
+    }
 
     // Wrap the run method to flush pending learns and print summary when crawl completes
     if (typeof crawlerAny.run === "function") {
@@ -779,10 +1008,46 @@ export class FetchBrain {
         };
         const changeBase = safeChangeStats(client);
         const runId = nextRunId();
+        let analyticsQueue: AnalyticsQueue | undefined;
+        if (analyticsOn) {
+          try {
+            const mod = await loadCollector();
+            if (mod) {
+              const analyticsRunId = randomUUID();
+              const scraper = client.getScraperName();
+              analyticsQueue = new mod.AnalyticsQueue(
+                (gz, signal) => client.postAnalyticsEvents(gz, analyticsRunId, signal),
+                { wrap: (events, seq) => ({ runId: analyticsRunId, scraper, seq, events }) },
+              );
+              collector = new mod.Collector(analyticsQueue, {
+                runId: analyticsRunId,
+                scraper,
+                crawlerType,
+                sdkVersion: mod.SDK_VERSION,
+                platform: process.env.APIFY_IS_AT_HOME || process.env.APIFY_ACTOR_ID ? "apify" : "other",
+              });
+              blockedByRequest.clear();
+              analyticsQueue.start();
+            }
+          } catch (analyticsErr) {
+            collector = undefined;
+            analyticsQueue = undefined;
+            logger.debug(`Analytics off for this run: ${analyticsErr}`);
+          }
+        }
         try {
           const result = await originalRun(...args);
           return result;
         } finally {
+          // Final analytics flush: bounded (2 s), never throws into the run.
+          if (analyticsQueue) {
+            try {
+              await analyticsQueue.stop();
+            } catch (analyticsErr) {
+              logger.debug(`Analytics flush skipped: ${analyticsErr}`);
+            }
+            collector = undefined;
+          }
           // Flush pending learn requests before shutdown
           logger.debug("Flushing pending learn requests on crawl complete");
           await client.flushLearnBatch();

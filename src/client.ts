@@ -176,12 +176,12 @@ export class FetchBrainClient {
   private config: Required<
     Omit<
       FetchBrainConfig,
-      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection"
+      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection" | "analytics"
     >
   > &
     Pick<
       FetchBrainConfig,
-      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection"
+      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection" | "analytics"
     >;
   private circuitBreaker: CircuitBreaker;
   /**
@@ -239,6 +239,7 @@ export class FetchBrainClient {
       logUrl: config.logUrl, // enhance-only; stored so getConfig() round-trips
       scraper: config.scraper,
       changeDetection: config.changeDetection,
+      analytics: config.analytics, // enhance-only; stored so getConfig() round-trips
       reportRuns: config.reportRuns ?? true,
     };
 
@@ -745,6 +746,11 @@ export class FetchBrainClient {
       this.logger.debug("Analytics events post failed:", error);
       return null;
     }
+  }
+
+  /** The resolved scraper name (valid option, else env var); undefined = default memory. */
+  getScraperName(): string | undefined {
+    return this.scraperName;
   }
 
   /** Fetch the analytics config for this key. Never throws: failure returns null. */

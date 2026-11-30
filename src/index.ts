@@ -42,6 +42,7 @@ export { createLogger } from "./logger";
 // Types
 export type {
   FetchBrainConfig,
+  AnalyticsConfig,
   MemoryDepth,
   RawRequest,
   RecallRequest,

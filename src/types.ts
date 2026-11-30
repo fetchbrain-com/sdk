@@ -226,6 +226,16 @@ export interface FetchBrainConfig {
    * Circuit breaker configuration for stability
    */
   circuitBreaker?: Partial<CircuitBreakerConfig>;
+
+  /** Scraper analytics. Off by default. */
+  analytics?: AnalyticsConfig;
+}
+
+/** Scraper analytics options. */
+export interface AnalyticsConfig {
+  enabled: boolean;
+  /** Up to 3 keys attached to each event for this request (values ≤64 characters). */
+  context?: (request: { url: string; label?: string; userData: Record<string, unknown> }) => Record<string, unknown>;
 }
 
 /**
