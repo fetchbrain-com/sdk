@@ -215,7 +215,7 @@ export class FetchBrainClient {
   /** Valid, normalized scraper name (option, else env var); undefined = default memory. */
   private scraperName: string | undefined;
   /** Change counts, accumulated once per learn HTTP batch (never per learn() promise). */
-  private changeStats: ChangeStats = { changed: 0, unchanged: 0, firstSeen: 0, drift: [] };
+  private changeStats: ChangeStats = { changed: 0, unchanged: 0, firstSeen: 0, drift: [], known: 0 };
 
   constructor(config: FetchBrainConfig) {
     this.logger = createLogger(config.debug ? "debug" : "info", true);
@@ -223,6 +223,7 @@ export class FetchBrainClient {
       apiKey: config.apiKey,
       baseUrl: config.baseUrl || DEFAULT_BASE_URL,
       memory: config.memory || "recent",
+      recall: config.recall ?? true,
       learning: config.learning ?? true,
       alwaysRun: config.alwaysRun ?? false,
       refreshOnRebuild: config.refreshOnRebuild ?? false,
@@ -562,6 +563,11 @@ export class FetchBrainClient {
     const ignore = this.config.changeDetection?.ignoreFields;
     if (ignore && ignore.length > 0) request.ignore = ignore;
 
+    if (this.config.recall === false) {
+      request.observe = true;
+      request.memory = this.config.memory;
+    }
+
     const platformBuildId = getPlatformBuildId();
     if (this.config.refreshOnRebuild && platformBuildId) {
       request.build = platformBuildId;
@@ -638,6 +644,7 @@ export class FetchBrainClient {
     stats.changed += num(response.changed);
     stats.unchanged += num(response.unchanged);
     stats.firstSeen += num(response.firstSeen);
+    stats.known = (stats.known ?? 0) + num(response.known);
     const drift = Array.isArray(response.drift) ? response.drift : [];
     for (const item of drift) {
       if (

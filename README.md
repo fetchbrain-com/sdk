@@ -243,6 +243,7 @@ interface FetchBrainConfig {
   scraper?: string; // Name this scraper so it gets its own memory (or set FETCHBRAIN_SCRAPER_ID)
   baseUrl?: string; // API URL (default: https://api.fetchbrain.com)
   memory?: MemoryDepth; // How far back the brain recalls (default: "recent")
+  recall?: boolean; // Recall known pages and skip their fetches; false = fetch and learn everything (default: true)
   learning?: boolean; // Teach the brain from scraped data (default: true)
   alwaysRun?: boolean | string | string[]; // Handlers that still run when a request is known (default: false)
   skipLabels?: string[]; // Labels that bypass FetchBrain entirely (default: none)

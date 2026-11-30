@@ -133,7 +133,7 @@ describe("client change stats and ignore", () => {
     const c = new real({ apiKey: "k", baseUrl: "http://x", batch: { maxSize: 3, maxWait: 50 } });
     await Promise.all([1, 2, 3].map((i) => c.learn({ url: `https://a.test/${i}` }, { i })));
     expect(fetchMock.mock.calls.filter((x) => String(x[0]).endsWith("/v1/learn"))).toHaveLength(1);
-    expect(c.getChangeStats()).toEqual({ changed: 2, unchanged: 1, firstSeen: 0, drift: [drift] });
+    expect(c.getChangeStats()).toEqual({ changed: 2, unchanged: 1, firstSeen: 0, drift: [drift], known: 0 });
 
     // a second batch with the same drift item adds counts but not a duplicate item
     await Promise.all([4, 5, 6].map((i) => c.learn({ url: `https://a.test/${i}` }, { i })));

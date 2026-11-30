@@ -344,6 +344,8 @@ export class FetchBrain {
   ): T & { fetchBrain: FetchBrainClient } {
     const client = new FetchBrainClient(config);
     const logger = createLogger(config.debug ? "debug" : "info", true);
+    // recall:false (observe): never recall or skip — every page runs and is learned.
+    const observe = config.recall === false;
 
     // Telemetry is OPT-IN (`telemetry: { enabled: true }`); off otherwise. When on it
     // is pseudonymous — sent with the API key — see README "Telemetry (opt-in)".
@@ -544,6 +546,10 @@ export class FetchBrain {
           }
         } else if (preRecalled) {
           aiResult = preRecalled; // pre-checked and unknown — no second recall
+        } else if (observe) {
+          // No recall round-trip (and no recall quota): the handler always runs
+          // and its data is learned; learn reports what memory already knew.
+          aiResult = { known: false };
         } else {
           aiResult = await client.recall(rawRequest);
         }
@@ -911,7 +917,7 @@ export class FetchBrain {
               ? ((run.aiSkipped / managedRequests) * 100).toFixed(1)
               : "0";
 
-          let changes: { changed: number; drift: DriftItem[] } = { changed: 0, drift: [] };
+          let changes: { changed: number; drift: DriftItem[]; known: number } = { changed: 0, drift: [], known: 0 };
           try {
             const now = safeChangeStats(client);
             const key = (d: DriftItem) => `${d.label}\u0000${d.field}\u0000${d.kind}`;
@@ -919,13 +925,25 @@ export class FetchBrain {
             changes = {
               changed: Math.max(0, now.changed - changeBase.changed) || 0,
               drift: now.drift.filter((d) => !seen.has(key(d))),
+              known: Math.max(0, (now.known ?? 0) - (changeBase.known ?? 0)) || 0,
             };
           } catch (diffErr) {
             logger.debug(`Change summary skipped: ${diffErr}`);
           }
-          const showChanged = config.changeDetection?.enabled === true || changes.changed > 0;
+          const showChanged = observe || config.changeDetection?.enabled === true || changes.changed > 0;
 
-          logger.info(
+          if (observe) {
+            logger.info(
+              `👀 Observe run finished: learned: ${run.learned}, scraped: ${run.scraped}, changed: ${changes.changed}` +
+                (skipLabels ? `, bypassed: ${run.bypassed}` : "") +
+                `, duration: ${duration}s`,
+            );
+            if (changes.known > 0) {
+              logger.info(
+                `${changes.known} ${changes.known === 1 ? "page was" : "pages were"} already known — recall (the default) would have skipped ${changes.known === 1 ? "that fetch" : "those fetches"}.`,
+              );
+            }
+          } else logger.info(
             `🧠 Finished! recalled: ${run.recalled}/${managedRequests} (${savingsPercent}%), ` +
               `requests skipped: ${run.requestsSkipped}, ` +
               `learned: ${run.learned}, scraped: ${run.scraped}` +
@@ -937,7 +955,7 @@ export class FetchBrain {
           // Pages recalled only after their fetch could have skipped it. The tip does
           // not apply with retryOnBlocked (its blocked-check needs the fetch) or with
           // preRecall off.
-          if (run.lateRecalls > 0 && !crawlerAny.retryOnBlocked && config.preRecall !== false) {
+          if (!observe && run.lateRecalls > 0 && !crawlerAny.retryOnBlocked && config.preRecall !== false) {
             logger.info(
               `${run.lateRecalls} ${run.lateRecalls === 1 ? "page was" : "pages were"} recalled after ${run.lateRecalls === 1 ? "it was" : "they were"} fetched; enqueue them with context.crawler.addRequests([...]) to skip the fetch (non-GET requests also need an explicit uniqueKey).`,
             );
@@ -964,7 +982,9 @@ export class FetchBrain {
                 learned: run.learned,
                 recalled: run.recalled,
                 requestsSkipped: run.requestsSkipped,
-                lateRecalls: run.lateRecalls,
+                // recall:false: pages memory already knew were fetched anyway —
+                // the same untapped savings late recalls report.
+                lateRecalls: observe ? changes.known : run.lateRecalls,
                 bypassed: run.bypassed,
                 labels,
               });
@@ -1003,7 +1023,7 @@ export class FetchBrain {
     // feed the queue via generators/other paths and pass through un-recalled — inside
     // a handler, enqueue follow-ups with `context.crawler.addRequests([...])` to get
     // pre-recall (see README).
-    if (config.preRecall !== false && typeof crawlerAny.addRequests === "function") {
+    if (!observe && config.preRecall !== false && typeof crawlerAny.addRequests === "function") {
       const originalAddRequests = crawlerAny.addRequests.bind(crawlerAny);
       if (crawlerAny.retryOnBlocked) {
         logger.info(

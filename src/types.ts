@@ -63,12 +63,23 @@ export interface ChangeStats {
   unchanged: number;
   firstSeen: number;
   drift: DriftItem[];
+  /** recall:false: learned pages memory already knew. Optional for older snapshots. */
+  known?: number;
 }
 
 /** Configuration for FetchBrain SDK */
 export interface FetchBrainConfig {
   /** API key for authentication */
   apiKey: string;
+
+  /**
+   * Recall known pages and skip their fetches (default: true). With `false`
+   * FetchBrain never recalls or skips: every page is fetched, handled and learned
+   * (sent with `observe: true` and your `memory` depth), and the run summary shows
+   * how many fetches recall would have skipped. `alwaysRun` and `preRecall` have no
+   * effect. Independent of `learning`.
+   */
+  recall?: boolean;
 
   /**
    * Name this scraper so it gets its own memory (otherwise every scraper on
@@ -283,6 +294,10 @@ export interface LearnRequest {
   entries: { request: RawRequest; data: LearnedData }[];
   build?: string;
   ignore?: string[];
+  /** recall:false: learn without the hot recall copy; the response reports `known`. */
+  observe?: boolean;
+  /** Memory depth `known` is judged against (recall:false). */
+  memory?: MemoryDepth;
 }
 
 /** Learn response from the API */
@@ -295,6 +310,8 @@ export interface LearnResponse {
   firstSeen?: number;
   changedByLabel?: Record<string, number>;
   drift?: DriftItem[];
+  /** recall:false: entries memory already knew (fetches recall would have skipped). */
+  known?: number;
 }
 
 /** Stats response from the API */
