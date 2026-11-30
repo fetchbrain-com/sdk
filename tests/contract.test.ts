@@ -138,9 +138,33 @@ describe("ask wire contract", () => {
     expect(res.model).toBe("gemma-4-26b");
     // Typed fields: the credits billed and why the default model answered.
     const credits: number | undefined = res.credits;
-    const fallback: "busy" | "unavailable" | undefined = res.fallback;
+    const fallback: "busy" | "unavailable" | "provider_error" | undefined = res.fallback;
     expect(credits).toBe(1);
     expect(fallback).toBe("busy");
+  });
+
+  it("returns sources with provider_error and a code when your linked model didn't answer", async () => {
+    const client = new FetchBrainClient({ apiKey: "fb_test_123" });
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          sources: [{ score: 0.9, url: "https://shop.example/p/1", data: { title: "Blue Widget" } }],
+          status: "ok",
+          model: "byok",
+          credits: 1,
+          fallback: "provider_error",
+          code: "BYOK_KEY_INVALID",
+        }),
+        { status: 200 },
+      ),
+    );
+    const res = await client.ask("blue widgets", { answer: true, model: "byok" });
+    const code: "BYOK_KEY_INVALID" | "BYOK_PROVIDER_BUSY" | "BYOK_PROVIDER_FAILED" | undefined = res.code;
+    expect(res.status).toBe("ok");
+    expect(res.answer).toBeUndefined();
+    expect(res.sources).toHaveLength(1);
+    expect(res.fallback).toBe("provider_error");
+    expect(code).toBe("BYOK_KEY_INVALID");
   });
 
   it("surfaces a 4xx as rejected (with the server's error) WITHOUT tripping the circuit breaker", async () => {
