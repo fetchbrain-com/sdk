@@ -25,7 +25,15 @@
  *  - p99 handler time: the bench wraps the handler FetchBrain installed, so the time
  *    includes everything the SDK (and analytics) does on the request path.
  *  - event-loop lag: perf_hooks.monitorEventLoopDelay (5 ms resolution) p99,
- *    enabled from the first to the last request.
+ *    enabled from the first to the last request. INFORMATIONAL only (ruling R27): the
+ *    crawl's own synchronous work (Crawlee + SDK, not GC: ~1 pause ≥25 ms per crawl)
+ *    puts its p99 at ~30-35 ms with a run-to-run spread far above 1 ms (an A/A run
+ *    drifted +4.75 ms), so it cannot resolve the budget. The off arm's min-max spread
+ *    is printed next to it as this run's noise floor.
+ *  - analytics blocking (gated, ruling R27): bench/analytics-blocking.ts times every
+ *    synchronous analytics block directly in its own process: hot path per request
+ *    (p99 ≤ 0.5 ms), flush preparation of a full 250-event batch, the retry path and
+ *    run end (each p99 ≤ 1 ms, the event-loop budget).
  *  - extra memory (the §7b "≤5 MB RSS" line): live memory, i.e. heapUsed + external
  *    read right after a forced GC at 25/50/75% of the requests (highest of the
  *    three) minus the same before run(). This is the gated number. Raw RSS cannot
@@ -46,8 +54,9 @@
  *  - BENCH_AA=1 replaces "on" with a second "off" arm (and drops chaos/browser
  *    arms): an A/A run that shows how far identical crawls drift under this method.
  *
- * Budgets (§7b, never loosen): throughput -2%, p99 handler +0.5 ms, event-loop p99
- * +1 ms, RSS +5 MB, run-end +2 s, 0 crawl errors in every arm. Any miss exits 1.
+ * Budgets (§7b, never loosen): throughput -2%, p99 handler +0.5 ms, event-loop
+ * blocking ≤1 ms (direct, see above), extra memory +5 MB (post-GC live memory, ruling
+ * R29), run-end +2 s, 0 crawl errors in every arm. Any miss exits 1.
  *
  * Env: BENCH_REQUESTS (default 50000), BENCH_BROWSER_REQUESTS (5000), BENCH_REPS (5),
  * BENCH_BROWSER_REPS (= BENCH_REPS), BENCH_CHAOS_REPS (3), BENCH_AA=1, SKIP_BROWSER_BENCH=1, BENCH_NO_GATE=1 (print only; for
@@ -58,6 +67,7 @@ import http from "node:http";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { gunzipSync } from "node:zlib";
+import { blockingBench, type BlockStats } from "./analytics-blocking";
 import { fileURLToPath } from "node:url";
 
 type Mode = "healthy" | "error500" | "slow" | "hang";
@@ -330,7 +340,7 @@ async function worker(arm: ArmSpec, ports: Ports): Promise<void> {
 
 // ---------------------------------------------------------------- orchestrator
 
-function runChild(args: string[]): Promise<Result> {
+function runChild<T = Result>(args: string[]): Promise<T> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--expose-gc", "--no-deprecation", "--import", "tsx", SELF, ...args], {
       stdio: ["ignore", "pipe", "inherit"],
@@ -339,7 +349,7 @@ function runChild(args: string[]): Promise<Result> {
     child.stdout.on("data", (d: Buffer) => (out += d.toString("utf8")));
     child.on("exit", (code) => {
       const line = out.split("\n").find((l) => l.startsWith(RESULT_TAG));
-      if (code === 0 && line) resolve(JSON.parse(line.slice(RESULT_TAG.length)) as Result);
+      if (code === 0 && line) resolve(JSON.parse(line.slice(RESULT_TAG.length)) as T);
       else reject(new Error(`crawl worker exited ${code}: ${out.slice(-500)}`));
     });
   });
@@ -379,7 +389,7 @@ function summarize(rs: Result[]): Result {
   };
 }
 
-const BUDGET = { throughputDrop: 0.02, handlerP99Ms: 0.5, loopP99Ms: 1, rssMb: 5, runEndMs: 2000 };
+const BUDGET = { throughputDrop: 0.02, handlerP99Ms: 0.5, rssMb: 5, runEndMs: 2000 };
 
 async function main(): Promise<void> {
   const nCheerio = env("BENCH_REQUESTS", 50_000);
@@ -391,6 +401,8 @@ async function main(): Promise<void> {
   const skipBrowser = process.env.SKIP_BROWSER_BENCH === "1";
   const gate = process.env.BENCH_NO_GATE !== "1";
 
+  // Direct analytics blocking first, in its own fresh process.
+  const blocking = await runChild<BlockStats[]>(["--micro"]);
   const { child, ports } = await startServers();
   const results = new Map<string, { spec: ArmSpec; runs: Result[] }>();
   const record = async (spec: ArmSpec) => {
@@ -482,8 +494,6 @@ async function main(): Promise<void> {
       if (drop > BUDGET.throughputDrop) failures.push(`${spec.name}: throughput -${(drop * 100).toFixed(2)}% (budget -2%)`);
       if (s.handlerP99 - b.handlerP99 > BUDGET.handlerP99Ms)
         failures.push(`${spec.name}: p99 handler +${(s.handlerP99 - b.handlerP99).toFixed(3)} ms (budget +0.5 ms)`);
-      if (s.loopP99 - b.loopP99 > BUDGET.loopP99Ms)
-        failures.push(`${spec.name}: event-loop p99 +${(s.loopP99 - b.loopP99).toFixed(2)} ms (budget +1 ms)`);
       if (s.heapDeltaMb - b.heapDeltaMb > BUDGET.rssMb)
         failures.push(`${spec.name}: memory +${(s.heapDeltaMb - b.heapDeltaMb).toFixed(1)} MB (budget +5 MB)`);
       if (s.runEndMs - b.runEndMs > BUDGET.runEndMs)
@@ -491,12 +501,33 @@ async function main(): Promise<void> {
       if (spec.analytics && spec.mode === "healthy" && s.events === 0) failures.push(`${spec.name}: the API mock received no analytics events`);
     }
   }
-  const header = ["arm", "req/s", "p99 handler ms", "loop p99 ms", "live MB", "GC'd RSS MB", "peak RSS MB", "run end ms", "start ms", "errors", "batches/events"];
+  const header = ["arm", "req/s", "p99 handler ms", "loop p99 ms (info)", "live MB", "GC'd RSS MB", "peak RSS MB", "run end ms", "start ms", "errors", "batches/events"];
   const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
   const line = (cells: string[]) => `| ${cells.map((c, i) => c.padEnd(widths[i])).join(" | ")} |`;
   console.log(`\n${line(header)}\n|${widths.map((w) => "-".repeat(w + 2)).join("|")}|`);
   for (const r of rows) console.log(line(r));
   console.log("\nMedians per arm; deltas in brackets vs the arm's baseline (same crawler, analytics off).");
+  for (const [name, { spec, runs }] of results) {
+    if (spec.baseline || runs.length < 2) continue;
+    const loops = runs.map((r) => r.loopP99);
+    const lo = Math.min(...loops);
+    const hi = Math.max(...loops);
+    console.log(
+      `Loop p99 noise floor (${name}, ${runs.length} crawls): ${lo.toFixed(2)}-${hi.toFixed(2)} ms, ` +
+        `spread ${(hi - lo).toFixed(2)} ms; crawl-level loop deltas are informational (an A/A run drifted +4.75 ms).`,
+    );
+  }
+
+  const bw = Math.max(...blocking.map((b) => b.name.length));
+  console.log(`\nAnalytics blocking, timed directly (ms):\n| ${"block".padEnd(bw)} | samples |    p50 |    p99 |    max | budget (p99) |`);
+  console.log(`|${"-".repeat(bw + 2)}|---------|--------|--------|--------|--------------|`);
+  for (const b of blocking) {
+    console.log(
+      `| ${b.name.padEnd(bw)} | ${String(b.samples).padStart(7)} | ${b.p50.toFixed(3).padStart(6)} | ` +
+        `${b.p99.toFixed(3).padStart(6)} | ${b.max.toFixed(3).padStart(6)} | ${`≤ ${b.budget}`.padStart(12)} |`,
+    );
+    if (b.p99 > b.budget) failures.push(`analytics blocking, ${b.name}: p99 ${b.p99.toFixed(3)} ms (budget ${b.budget} ms)`);
+  }
 
   if (failures.length > 0) {
     console.log(`\n${gate ? "FAIL" : "Budget misses (gate off: BENCH_NO_GATE=1)"}:\n  ${failures.join("\n  ")}`);
@@ -509,6 +540,11 @@ async function main(): Promise<void> {
 const argv = process.argv.slice(2);
 if (argv[0] === "--serve") serve();
 else if (argv[0] === "--arm") void worker(JSON.parse(argv[1]) as ArmSpec, JSON.parse(argv[2]) as Ports);
+else if (argv[0] === "--micro")
+  void blockingBench().then((r) => {
+    process.stdout.write(`${RESULT_TAG}${JSON.stringify(r)}\n`);
+    process.exit(0);
+  });
 else
   void main().catch((err) => {
     console.error(err);

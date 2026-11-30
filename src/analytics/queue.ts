@@ -41,6 +41,8 @@ interface Job {
   n: number;
   attempts: number;
   firstAt: number;
+  /** The batch's compressed payload, built once: a retry resends these bytes (same seq). */
+  gz?: Uint8Array;
 }
 
 export class AnalyticsQueue {
@@ -82,7 +84,9 @@ export class AnalyticsQueue {
     this.maxBatch = opts.maxBatch ?? 250;
     this.flushMs = opts.flushMs ?? 30_000;
     this.capacity = opts.capacity ?? 10_000;
-    this.finalFlushTimeoutMs = opts.finalFlushTimeoutMs ?? 2_000;
+    // 1.8 s, not 2 s: the run-end budget is ≤2 s extra, and a timer set at the budget
+    // overshoots it by its own jitter.
+    this.finalFlushTimeoutMs = opts.finalFlushTimeoutMs ?? 1_800;
     this.maxBatchAttempts = opts.maxBatchAttempts ?? 5;
     this.maxBatchAgeMs = opts.maxBatchAgeMs ?? 600_000;
     this.compress = opts.compress ?? ((j) => gzipAsync(j));
@@ -230,7 +234,8 @@ export class AnalyticsQueue {
 
     let gz: Uint8Array;
     try {
-      gz = await this.compress(JSON.stringify(this.wrap(job.batch, job.seq)));
+      // Serialize once per batch: a retry must not re-run JSON.stringify on the event loop.
+      gz = job.gz ??= await this.compress(JSON.stringify(this.wrap(job.batch, job.seq)));
     } catch {
       if (gen !== this.generation) return false;
       // An unserializable batch would fail forever: discard it.

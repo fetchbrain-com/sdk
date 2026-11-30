@@ -82,17 +82,41 @@ describe('AnalyticsQueue', () => {
     await q.stop();
   });
 
-  it('stop() with a hanging send resolves within 2000 ms of fake time', async () => {
+  it('stop() with a hanging send resolves within 1800 ms of fake time', async () => {
     const q = new AnalyticsQueue(() => new Promise(() => {}), { compress });
     q.start();
     q.push(ev(1));
     let done = false;
     const p = q.stop().then(() => { done = true; });
-    await settle(1_900);
+    await settle(1_700);
     expect(done).toBe(false);
     await settle(200);
     await p;
     expect(done).toBe(true);
+  });
+
+  it('a retried batch reuses its compressed bytes: serialized once, same payload', async () => {
+    const compressSpy = vi.fn(compress);
+    const sent: Uint8Array[] = [];
+    let fail = 2;
+    const q = new AnalyticsQueue(
+      async (gz) => {
+        sent.push(gz);
+        return fail-- > 0 ? null : {};
+      },
+      { compress: compressSpy, wrap: (events, seq) => ({ seq, events }) },
+    );
+    q.start();
+    for (let i = 0; i < 3; i++) q.push(ev(i));
+    await settle(30_000); // first attempt fails
+    await settle(5_000); // retry 1 fails
+    await settle(10_000); // retry 2 succeeds
+    expect(sent).toHaveLength(3);
+    expect(compressSpy).toHaveBeenCalledTimes(1);
+    expect(sent[1]).toBe(sent[0]);
+    expect(sent[2]).toBe(sent[0]);
+    expect(q.size).toBe(0);
+    await q.stop();
   });
 
   it('timer is unref\'d', () => {
