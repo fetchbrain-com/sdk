@@ -83,9 +83,9 @@ const MAX_CHILD_LABELS = 50;
 
 // Adaptive sampling: above this many requests/s, routine request events are sampled.
 const SAMPLE_THRESHOLD = 200;
-// Rate window: ~1 s as 10 slots of 100 ms (O(1) state; a slot is cleared as time moves past it).
+// Rate window: sliding 10 s as 10 slots of 1 s (O(1) state; a slot is cleared as time moves past it).
 const SLOTS = 10;
-const SLOT_MS = 100;
+const SLOT_MS = 1_000;
 const ROUTINE: ReadonlySet<Outcome> = new Set<Outcome>(['scraped', 'recalled', 'skipped']);
 
 // Error grouping bounds (per run).
@@ -327,7 +327,7 @@ export class Collector {
     this.queue.push(event);
   }
 
-  /** Requests/s over the last ~1 s; counts this request. O(1) amortized. */
+  /** Requests/s over the last 10 s; counts this request. O(1) amortized. */
   private tickRate(): number {
     const t = this.now();
     const abs = Math.floor(t / SLOT_MS);
@@ -343,8 +343,9 @@ export class Collector {
     }
     this.slots[this.slotAbs % SLOTS]++;
     this.windowSum++;
-    // Divided by the whole ~1 s window (never less), so a startup burst of a few
-    // dozen requests in one slot does not read as a high rate.
+    // Divided by the whole 10 s window (never less), so a startup burst does not
+    // read as a high rate (sampling starts once the window really holds >2,000).
+    // Weights stay exact whatever the estimate, since weight = 1/p.
     return this.windowSum / ((SLOTS * SLOT_MS) / 1000);
   }
 

@@ -55,12 +55,13 @@ type AnalyticsRequest = {
 /** Children of one enqueue call: child label → [added, alreadyQueued]. */
 type FanOutTally = Map<string, [number, number]>;
 const MAX_TALLY_LABELS = 50;
-const DEFAULT_CHILD_LABEL = "default";
+// Unlabeled children use the run report / dashboard convention for "no label".
+const DEFAULT_CHILD_LABEL = "_nolabel";
 
 /** Max wait for the per-run analytics config; past it the run starts with defaults. */
 const ANALYTICS_CONFIG_TIMEOUT_MS = 2_000;
 
-/** Custom analytics event function (`context.ai.capture`, `crawler.fetchBrain.capture`, `capture`). */
+/** Custom analytics event function (`context.brain.capture`, `crawler.fetchBrain.capture`, `capture`). */
 export type CaptureFn = (name: string, props?: Record<string, unknown>) => void;
 
 // Requests tracked for blocked attempts across retries (entries leave at the final outcome).
@@ -384,6 +385,11 @@ export interface FetchBrainContext {
   data?: LearnedData;
   /** Use brain data and skip scraping (call in handler to early return) */
   use: () => Promise<void>;
+  /**
+   * Send a custom analytics event for this request (up to 10 props: strings ≤200
+   * characters, numbers or booleans). Does nothing when analytics is off; never throws.
+   */
+  capture: CaptureFn;
 }
 
 /**
@@ -878,7 +884,7 @@ export class FetchBrain {
       }
     };
     /**
-     * `crawler.fetchBrain.capture` / `context.ai.capture`: inside a handler of this
+     * `crawler.fetchBrain.capture` / `context.brain.capture`: inside a handler of this
      * crawler it carries the request's label and context; elsewhere during a run
      * it has no label; outside a run (or with analytics off) it does nothing.
      */
@@ -892,7 +898,6 @@ export class FetchBrain {
       }
     };
     client.capture = clientCapture;
-    const aiApi = Object.freeze({ capture: clientCapture });
 
     // Create wrapped handler
     const wrappedHandler = async (context: RequestHandlerContext) => {
@@ -903,8 +908,6 @@ export class FetchBrain {
 
       // Track request
       runStats.totalRequests++;
-      // context.ai.capture: always present so handlers can call it whether or not analytics is on.
-      context.ai = aiApi;
       // Analytics label of this request (only computed while analytics is on for the run).
       const aLabel = collector ? reportLabel(label) : NO_LABEL;
 
@@ -1068,6 +1071,8 @@ export class FetchBrain {
               await fireOnRecalled(aiResult.data);
             }
           },
+          // Custom analytics event for this request; a no-op when analytics is off. Never throws.
+          capture: clientCapture,
         };
 
         // Save in userData for reference

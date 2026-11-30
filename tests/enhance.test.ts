@@ -461,8 +461,7 @@ describe("FetchBrain.enhance", () => {
       expect(handlerContext.brain).not.toHaveProperty("confidence");
       expect(handlerContext.brain.data).toEqual({ title: "AI Data" });
       await handlerContext.brain.use();
-      // The old context.ai surface is gone; only analytics capture() lives there now.
-      expect(Object.keys(handlerContext.ai)).toEqual(["capture"]);
+      expect(handlerContext.ai).toBeUndefined(); // old surface fully gone
     });
 
     it("should allow use() to push brain data", async () => {

@@ -201,12 +201,13 @@ describe("fan-out", () => {
       count: 5,
       alreadyQueued: 0,
     });
-    expect(enq.find((e) => e.props.childLabel === "default")!.props).toMatchObject({
+    expect(enq.find((e) => e.props.childLabel === "_nolabel")!.props).toMatchObject({
       label: "LIST",
       count: 1,
       alreadyQueued: 0,
     });
-    expect(h.collectors[0].labelStats().LIST.enqueued).toEqual({ DETAIL: 5, default: 1 });
+    expect(h.collectors[0].labelStats().LIST.enqueued).toEqual({ DETAIL: 5, _nolabel: 1 });
+    expect(h.collectors[0].labelStats().LIST.enqueued._nolabel).toBe(1);
   });
 
   it("enqueueLinks: two LIST pages linking the same 3 DETAIL URLs → count 3, alreadyQueued 3", {
@@ -522,7 +523,7 @@ describe("sampling", () => {
 });
 
 describe("capture()", () => {
-  it("context.ai.capture, crawler.fetchBrain.capture and standalone capture all arrive with label and runId", {
+  it("context.brain.capture, crawler.fetchBrain.capture and standalone capture all arrive with label and runId", {
     timeout: 30_000,
   }, async () => {
     const api = useApi();
@@ -530,7 +531,8 @@ describe("capture()", () => {
     const crawler = new CheerioCrawler(
       {
         requestHandler: async (ctx: any) => {
-          ctx.ai.capture("price_changed", { category: "shoes", delta: 3 });
+          expect(ctx.ai).toBeUndefined();
+          ctx.brain.capture("price_changed", { category: "shoes", delta: 3 });
           capture("standalone_evt", { n: 1 });
           enhanced.fetchBrain.capture("client_evt", { ok: true });
           exportedCapture("antibot.solve", { provider: "p", ms: 100, ok: true });
@@ -554,7 +556,7 @@ describe("capture()", () => {
     const crawler = new CheerioCrawler(
       {
         requestHandler: async (ctx: any) => {
-          ctx.ai.capture("x", { a: 1 });
+          ctx.brain.capture("x", { a: 1 });
           capture("y");
         },
       },
