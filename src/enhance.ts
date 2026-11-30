@@ -9,7 +9,7 @@ import {
 } from "./client";
 import { createLogger } from "./logger";
 import { getPlatformBuildId } from "./native-context";
-import type { AnalyticsQueue, Collector } from "./analytics/collector";
+import type { AnalyticsQueue, Collector, LabelStats } from "./analytics/collector";
 
 type CollectorModule = typeof import("./analytics/collector");
 let collectorModule: Promise<CollectorModule | undefined> | undefined;
@@ -159,6 +159,31 @@ function describeDrift(d: DriftItem): string {
       ? `type ${clipText(d.from, 32)} → ${clipText(d.to, 32)}`
       : `filled ${pct(Number(d.from))} → ${pct(Number(d.to))}`;
   return `⚠️ drift [${clipText(d.label, 64)}] ${clipText(d.field, 64)}: ${detail}`;
+}
+
+/** Quota helpers: a client without them (a test double) simply reports no limits. Never throw. */
+function safeBeginRun(client: FetchBrainClient): void {
+  try {
+    client.beginRun();
+  } catch {
+    // no quota tracking on this client
+  }
+}
+
+function safeQuotaState(client: FetchBrainClient): "ok" | "recall_cap" | "learn_cap" {
+  try {
+    return client.quotaState();
+  } catch {
+    return "ok";
+  }
+}
+
+function safeOnQuotaReached(client: FetchBrainClient, listener: ((cap: "recall" | "learn") => void) | undefined): void {
+  try {
+    client.onQuotaReached(listener);
+  } catch {
+    // no quota tracking on this client
+  }
 }
 
 /** Change totals from the client; a client without them (or a failure) reads as none. */
@@ -1366,6 +1391,9 @@ export class FetchBrain {
       const originalRun = crawlerAny.run.bind(crawlerAny);
       crawlerAny.run = async (...args: unknown[]) => {
         runStats.startTime = Date.now();
+        // A new run retries recall once even if an earlier run hit the monthly limit
+        // (plans can reset between runs); a still-capped account stops recall again.
+        safeBeginRun(client);
         const runStartedAt = new Date(runStats.startTime).toISOString();
         // Per-run isolation: the report, `changed` and warnings cover this run() only.
         labelStats.clear();
@@ -1385,6 +1413,10 @@ export class FetchBrain {
         const changeBase = safeChangeStats(client);
         const runId = nextRunId();
         let analyticsQueue: AnalyticsQueue | undefined;
+        // Same buyer hash as on events; undefined when analytics is inert or an input is missing.
+        let reportClient: string | undefined;
+        // Added to the run report only when the collector was active; 7b adds more keys here.
+        let reportAnalytics: { labels: Record<string, LabelStats> } | undefined;
         if (analyticsOn) {
           try {
             // Config and module load in parallel; the config wait is bounded so a slow
@@ -1421,6 +1453,14 @@ export class FetchBrain {
                 },
                 { debug: (msg) => logger.debug(msg) },
               );
+              reportClient = clientHash;
+              // quota_reached: once per run per cap.
+              const quotaSeen = new Set<string>();
+              safeOnQuotaReached(client, (cap) => {
+                if (quotaSeen.has(cap)) return;
+                quotaSeen.add(cap);
+                collector?.quotaReached(cap);
+              });
               blockedByRequest.clear();
               emittedThenFailed.clear();
               const memoryMb = Number(process.env.APIFY_MEMORY_MBYTES);
@@ -1435,6 +1475,8 @@ export class FetchBrain {
           } catch (analyticsErr) {
             collector = undefined;
             analyticsQueue = undefined;
+            reportClient = undefined;
+            safeOnQuotaReached(client, undefined);
             logger.debug(`Analytics off for this run: ${analyticsErr}`);
           }
         }
@@ -1446,6 +1488,7 @@ export class FetchBrain {
           if (analyticsQueue) {
             try {
               collector?.runFinished({ durationMs: Date.now() - runStats.startTime });
+              if (collector) reportAnalytics = { labels: collector.labelStats() };
             } catch (analyticsErr) {
               logger.debug(`Analytics skipped: ${analyticsErr}`);
             }
@@ -1456,6 +1499,7 @@ export class FetchBrain {
             }
             collector = undefined;
           }
+          safeOnQuotaReached(client, undefined);
           // Flush pending learn requests before shutdown
           logger.debug("Flushing pending learn requests on crawl complete");
           await client.flushLearnBatch();
@@ -1512,7 +1556,9 @@ export class FetchBrain {
               );
             }
           } else logger.info(
-            `🧠 Finished! recalled: ${run.recalled}/${managedRequests} (${savingsPercent}%), ` +
+            `🧠 Finished! recalled: ${run.recalled}/${managedRequests} ` +
+              (safeQuotaState(client) === "recall_cap" ? "(monthly recall limit reached)" : `(${savingsPercent}%)`) +
+              ", " +
               `requests skipped: ${run.requestsSkipped}, ` +
               `learned: ${run.learned}, scraped: ${run.scraped}` +
               (skipLabels ? `, bypassed: ${run.bypassed}` : "") +
@@ -1555,6 +1601,8 @@ export class FetchBrain {
                 lateRecalls: observe ? changes.known : run.lateRecalls,
                 bypassed: run.bypassed,
                 labels,
+                ...(reportClient ? { client: reportClient } : {}),
+                ...(reportAnalytics ? { analytics: reportAnalytics } : {}),
               });
               for (const flag of Array.isArray(flags) ? flags : []) {
                 if (

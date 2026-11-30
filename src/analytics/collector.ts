@@ -482,6 +482,11 @@ export class Collector {
     });
   }
 
+  /** The account hit a monthly limit. The caller emits it at most once per run per cap. */
+  quotaReached(cap: 'recall' | 'learn'): void {
+    this.queue.push({ name: 'quota_reached', props: { cap, ...this.props('') } });
+  }
+
   /** Exact run totals from the in-memory counters (failed = failed + blocked final outcomes). */
   runFinished(p: RunFinishedProps): void {
     let requests = 0;

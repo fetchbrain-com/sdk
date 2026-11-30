@@ -4,6 +4,8 @@
  * Type definitions for the FetchBrain SDK — memory for your scrapers.
  */
 
+import type { LabelStats } from "./analytics/collector";
+
 /** How far back the brain recalls: fresh=1h, recent=24h, standard=7d, deep=30d */
 export type MemoryDepth = "fresh" | "recent" | "standard" | "deep";
 
@@ -55,6 +57,10 @@ export interface RunReport {
   /** Pages handled outside FetchBrain (`skipLabels`). Per run() call. */
   bypassed?: number;
   labels?: Record<string, RunLabelCounts>;
+  /** Salted buyer hash (same as on analytics events). Omitted without a user id and account salt. */
+  client?: string;
+  /** Present only when analytics ran for this run. */
+  analytics?: { labels: Record<string, LabelStats> };
 }
 
 /** Change counts accumulated by a client, once per learn HTTP batch. */

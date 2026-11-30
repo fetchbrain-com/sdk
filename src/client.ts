@@ -222,6 +222,13 @@ export class FetchBrainClient {
   private warnedOversizeLearn = false;
   /** Warn about the learn cap once per pause, independent of the pause state. */
   private learnCapWarnedUntil = 0;
+  /**
+   * The monthly recall limit answered HARD_CAP_EXCEEDED. Recall (handler-time and
+   * enqueue-time bulk) stops for the rest of the run. Per client instance; reset by
+   * beginRun() so each new run() tries once more (a plan can reset between runs).
+   */
+  private recallCapped = false;
+  private quotaListener: ((cap: "recall" | "learn") => void) | undefined;
   /** Valid, normalized scraper name (option, else env var); undefined = default memory. */
   private scraperName: string | undefined;
   /** Change counts, accumulated once per learn HTTP batch (never per learn() promise). */
@@ -298,11 +305,55 @@ export class FetchBrainClient {
 
   /** True when recalls must not reach the API right now (crawl continues without). */
   private recallBlocked(): boolean {
-    return this.isKeyRejected() || this.circuitBreaker.isOpen();
+    return this.recallCapped || this.isKeyRejected() || this.circuitBreaker.isOpen();
+  }
+
+  /** Where the account stands against its limits: recall cap wins over learn cap. */
+  quotaState(): "ok" | "recall_cap" | "learn_cap" {
+    if (this.recallCapped) return "recall_cap";
+    if (Date.now() < this.learnCapWarnedUntil) return "learn_cap";
+    return "ok";
+  }
+
+  /**
+   * Start of a run(): the recall limit is retried once (plans can reset between
+   * runs); if the API still answers HARD_CAP_EXCEEDED, recall stops again for
+   * that run. The learn cap is month-bound and keeps its own pause.
+   */
+  beginRun(): void {
+    this.recallCapped = false;
+  }
+
+  /** Called (never throws into the caller) when a limit is first seen. Pass undefined to clear. */
+  onQuotaReached(listener: ((cap: "recall" | "learn") => void) | undefined): void {
+    this.quotaListener = listener;
+  }
+
+  private notifyQuota(cap: "recall" | "learn"): void {
+    try {
+      this.quotaListener?.(cap);
+    } catch (err) {
+      this.logger.debug("Quota listener failed:", err);
+    }
   }
 
   private isKeyRejected(): boolean {
     return Date.now() < this.keyRejectedUntil;
+  }
+
+  /** A 403 HARD_CAP_EXCEEDED on recall: warn once, pause recall for the run, tell the listener. */
+  private noteRecallCap(error: unknown): void {
+    if (
+      !(error instanceof ApiError) ||
+      error.status !== 403 ||
+      (error.code !== "HARD_CAP_EXCEEDED" && error.serverError !== "HARD_CAP_EXCEEDED") ||
+      this.recallCapped
+    ) {
+      return;
+    }
+    this.recallCapped = true;
+    this.logger.warn("Monthly recall limit reached — recall is paused until your plan resets; pages are fetched normally.");
+    this.notifyQuota("recall");
   }
 
   /**
@@ -550,8 +601,10 @@ export class FetchBrainClient {
 
       return results;
     } catch (error) {
-      if (!isOutage(error)) this.noteRefusal(error);
-      else if (outcome) outcome.outage = true;
+      if (!isOutage(error)) {
+        this.noteRefusal(error);
+        this.noteRecallCap(error);
+      } else if (outcome) outcome.outage = true;
       else this.circuitBreaker.recordFailure();
       throw error;
     }
@@ -610,6 +663,7 @@ export class FetchBrainClient {
           const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
           // Always extend (a shorter 429 pause may already be active).
           this.learnPausedUntil = Math.max(this.learnPausedUntil, monthStart);
+          this.notifyQuota("learn");
           if (this.learnCapWarnedUntil < monthStart) {
             this.learnCapWarnedUntil = monthStart;
             this.logger.warn(
@@ -694,7 +748,8 @@ export class FetchBrainClient {
    * failure or timeout it returns no flags.
    */
   async reportRun(report: RunReport, timeoutMs = REPORT_RUN_TIMEOUT): Promise<RunFlag[]> {
-    if (this.config.reportRuns === false || this.recallBlocked()) return [];
+    // Not recallBlocked(): the report is how a capped run reaches the dashboard.
+    if (this.config.reportRuns === false || this.isKeyRejected() || this.circuitBreaker.isOpen()) return [];
     try {
       const response = await this.makeRequest<{ flags?: RunFlag[] }>(
         "/v1/runs",
