@@ -21,6 +21,39 @@ describe('scrubMessage', () => {
     expect(scrubMessage("can't parse, don't retry")).toBe("can't parse, don't retry");
   });
 
+  it('scrubs proxy credentials', () => {
+    const out = scrubMessage('proxy bob:secret@px.example.com:8000 refused');
+    expect(out).toBe('proxy <url> refused');
+    expect(out).not.toMatch(/bob|secret|example/);
+  });
+
+  it('scrubs scheme-less hosts and relative paths', () => {
+    expect(scrubMessage('fetch www.shop.com/p/123/abc failed')).toBe('fetch <url> failed');
+    expect(scrubMessage('getaddrinfo ENOTFOUND shop.example.com')).toBe('getaddrinfo ENOTFOUND <host>');
+    expect(scrubMessage('at src/routes/detail.ts')).toBe('at <path>');
+    expect(scrubMessage('read ./data/bob/x.json')).toBe('read <path>');
+    expect(scrubMessage('see e.g. detail.ts:parse')).toBe('see e.g. detail.ts:parse');
+  });
+
+  it('scrubs unquoted tokens and keys', () => {
+    expect(scrubMessage('bad token eyJhbGciOi.abc.def')).toBe('bad <secret>');
+    expect(scrubMessage('Bearer fb_live_abcdef123456')).toBe('<secret>');
+    expect(scrubMessage('key fb_test_abcdef123456 bad')).toBe('key <secret> bad');
+    expect(scrubMessage('sig 9f86d081884c7d659a2feaa0c55ad015a3bf')).toBe('sig <secret>');
+  });
+
+  it('scrubs keyword secrets and known key prefixes', () => {
+    expect(scrubMessage('Authorization: Basic dXNlcjpwdw== sent')).toBe('<secret> sent');
+    expect(scrubMessage('bad api_key=hunter2 given')).toBe('bad <secret> given');
+    expect(scrubMessage('using ghp_abcdefgh1234 now')).toBe('using <secret> now');
+    expect(scrubMessage('apify_api_Abcd1234efgh x')).toBe('<secret> x');
+    expect(scrubMessage('sk_test_ABCDEFGH1 and xoxb-12345678abc')).toBe('<secret> and <secret>');
+  });
+
+  it('scrubs IPv6 addresses', () => {
+    expect(scrubMessage('connect 2001:db8::1 failed')).toBe('connect <ip> failed');
+  });
+
   it('caps very long messages', () => {
     expect(scrubMessage('x'.repeat(5000)).length).toBeLessThanOrEqual(500);
   });

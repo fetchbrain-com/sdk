@@ -48,6 +48,8 @@ const MAX_CUSTOM_PROPS = 10;
 const MAX_CUSTOM_STRING = 200;
 const MAX_NAME = 64;
 
+const KEY_RE = /^[A-Za-z0-9_.-]{1,40}$/;
+
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
@@ -57,8 +59,13 @@ export function sanitizeContext(raw: unknown): Record<string, string | number> |
   try {
     const out: Record<string, string | number> = {};
     let n = 0;
+    let seen = 0;
     for (const key of Object.keys(raw)) {
-      if (n >= MAX_CONTEXT_KEYS) break;
+      if (n + seen >= MAX_CONTEXT_KEYS) break;
+      if (!KEY_RE.test(key)) {
+        seen++; // invalid keys still use a slot
+        continue;
+      }
       const v = raw[key];
       if (typeof v === 'string') out[key] = v.slice(0, MAX_CONTEXT_VALUE);
       else if (typeof v === 'number' && Number.isFinite(v)) out[key] = v;
@@ -124,6 +131,7 @@ export function sanitizeCustom(
     let n = 0;
     for (const key of Object.keys(src)) {
       if (n >= MAX_CUSTOM_PROPS) break;
+      if (!KEY_RE.test(key)) continue;
       const v = cleanValue(src[key]);
       if (v === undefined) continue;
       out[key] = v;
