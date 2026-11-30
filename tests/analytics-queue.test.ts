@@ -215,6 +215,20 @@ describe('AnalyticsQueue', () => {
     await q.stop();
   });
 
+  it('pause(until) holds sends until then, clamped to 24 h; NaN is ignored', async () => {
+    const send = vi.fn(async () => ({}));
+    const q = new AnalyticsQueue(send, { compress });
+    q.pause(Number.NaN);
+    q.pause(Date.now() + 10 * 365 * 24 * 3600 * 1000);
+    q.start();
+    q.push(ev(1));
+    await settle(31_000);
+    expect(send).not.toHaveBeenCalled();
+    await settle(24 * 3600 * 1000);
+    expect(send).toHaveBeenCalledTimes(1);
+    await q.stop();
+  });
+
   it('clamps a huge pauseUntil to 24 h', async () => {
     const send = vi.fn(async () => ({ pauseUntil: Date.now() + 10 * 365 * 24 * 3600 * 1000 }));
     const q = new AnalyticsQueue(send, { compress });

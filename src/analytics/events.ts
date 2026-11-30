@@ -1,4 +1,3 @@
-// Consumed by the analytics collector (later Phase 1 tasks); exported ahead of its first importer.
 import { createHmac } from 'node:crypto';
 
 export type Outcome = 'scraped' | 'recalled' | 'skipped' | 'bypassed' | 'failed' | 'blocked';

@@ -320,7 +320,7 @@ describe("analytics request lifecycle", () => {
 
   it("percentiles report the bucket's geometric midpoint; bucket 0 reports 1 ms", () => {
     const pushed: unknown[] = [];
-    const c = new Collector({ push: (e: unknown) => pushed.push(e) } as any, {
+    const c = new Collector({ push: (e: unknown) => pushed.push(e), setBeforeFlush: () => {} } as any, {
       runId: "r",
       crawlerType: "T",
       sdkVersion: "x",

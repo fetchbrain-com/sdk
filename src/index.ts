@@ -30,8 +30,9 @@ export {
   createFetchBrain,
   pushData,
   getCurrentContext,
+  capture,
 } from "./enhance";
-export type { FetchBrainContext } from "./enhance";
+export type { FetchBrainContext, CaptureFn, EnhancedClient } from "./enhance";
 export { FetchBrainClient } from "./client";
 
 // Supporting modules

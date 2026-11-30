@@ -95,6 +95,12 @@ export class AnalyticsQueue {
     return this.endIdx - this.startIdx;
   }
 
+  /** Hold every send until `until` (epoch ms), clamped to ≤24 h ahead, like a server pause. NaN is ignored. */
+  pause(until: number): void {
+    if (typeof until !== 'number' || Number.isNaN(until)) return;
+    this.pausedUntil = Math.max(this.pausedUntil, Math.min(until, Date.now() + MAX_PAUSE_MS));
+  }
+
   setBeforeFlush(fn: () => AnalyticsEvent[]): void {
     this.beforeFlush = fn;
   }
@@ -265,9 +271,7 @@ export class AnalyticsQueue {
 
     this.failures = 0;
     this.notBefore = 0;
-    if (typeof result.pauseUntil === 'number') {
-      this.pausedUntil = Math.max(this.pausedUntil, Math.min(result.pauseUntil, Date.now() + MAX_PAUSE_MS));
-    }
+    if (typeof result.pauseUntil === 'number') this.pause(result.pauseUntil);
     if (result.drop) {
       this.dropped += job.batch.length;
       this.pending = undefined;

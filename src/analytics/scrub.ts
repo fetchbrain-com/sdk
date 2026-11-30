@@ -1,4 +1,3 @@
-// Consumed by the analytics collector (later Phase 1 tasks); exported ahead of its first importer.
 import { createHash } from 'node:crypto';
 
 const MAX_MESSAGE = 500;
