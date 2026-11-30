@@ -69,6 +69,8 @@ function percentile(h: Uint32Array, total: number, p: number): number | undefine
   return MAX_MS;
 }
 
+const BLOCKED_TYPES = new Set(['403', '429', '503', 'captcha', 'blocked']);
+
 const MAX_LABELS = 50;
 const OTHER_LABEL = '_other';
 const MAX_STATUS_CODES = 20;
@@ -148,9 +150,14 @@ export class Collector {
     return { ...this.base, seq: this.seq++, ts: Date.now(), label };
   }
 
-  /** Block type of a failed attempt (status first), or undefined when it was not blocked. */
+  /**
+   * Block type of a failed attempt, or undefined when it was not blocked. Blocked =
+   * status 403/429/503 or a captcha/blocked/rate-limit message; 404, 500, timeouts
+   * and plain handler errors are failures, not blocks.
+   */
   blockType(statusCode: number | undefined, message: string | undefined): string | undefined {
-    return detectBlockType(statusCode, message) ?? (statusCode === 403 || statusCode === 429 ? String(statusCode) : undefined);
+    const t = detectBlockType(statusCode, message);
+    return t !== undefined && BLOCKED_TYPES.has(t) ? t : undefined;
   }
 
   request(p: RequestRecord): void {

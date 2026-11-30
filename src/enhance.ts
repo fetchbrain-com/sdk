@@ -551,7 +551,7 @@ export class FetchBrain {
       c: Collector,
       ctx: { request: AnalyticsRequest },
       a: Attempt,
-      outcome: "scraped" | "recalled" | "bypassed" | "failed" | "blocked",
+      outcome: "scraped" | "recalled" | "skipped" | "bypassed" | "failed" | "blocked",
       blockType?: string,
     ) => {
       if (a.emitted) return;
@@ -577,7 +577,7 @@ export class FetchBrain {
     /** A handler-path final outcome (scraped / recalled / bypassed). */
     const recordSuccess = (
       context: RequestHandlerContext,
-      outcome: "scraped" | "recalled" | "bypassed",
+      outcome: "scraped" | "recalled" | "skipped" | "bypassed",
       handlerMs: number | undefined,
       recallMs: number | undefined,
     ) => {
@@ -794,7 +794,12 @@ export class FetchBrain {
             logger.debug(`Run stats skipped: ${countErr}`);
           }
           await fireOnRecalled(aiResult.data);
-          if (analyticsOn) recordSuccess(context, "recalled", undefined, recallMs);
+          // skipped: auto-skip without a fetch (navigation skipped); recalled: the
+          // page was fetched, then memory's data replaced the handler.
+          if (analyticsOn) {
+            const fetchSkipped = (request as { skipNavigation?: boolean }).skipNavigation === true;
+            recordSuccess(context, fetchSkipped ? "skipped" : "recalled", undefined, recallMs);
+          }
           return;
         }
 
@@ -1013,7 +1018,8 @@ export class FetchBrain {
           try {
             const mod = await loadCollector();
             if (mod) {
-              const analyticsRunId = randomUUID();
+              // The run report's id, so events join that run's report exactly.
+              const analyticsRunId = runId;
               const scraper = client.getScraperName();
               analyticsQueue = new mod.AnalyticsQueue(
                 (gz, signal) => client.postAnalyticsEvents(gz, analyticsRunId, signal),

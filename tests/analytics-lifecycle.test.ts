@@ -35,6 +35,7 @@ interface Batch {
 function createFakeApi(opts: { known?: (url: string) => boolean } = {}) {
   const batches: Batch[] = [];
   const paths: string[] = [];
+  const runReports: any[] = [];
   const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
     paths.push(path);
@@ -55,12 +56,14 @@ function createFakeApi(opts: { known?: (url: string) => boolean } = {}) {
     if (path === "/v1/learn") {
       return new Response(JSON.stringify({ learned: body.entries.length, status: "success" }), { status: 200 });
     }
+    if (path === "/v1/runs") runReports.push(body);
     return new Response(JSON.stringify({ received: true }), { status: 200 });
   };
   const events = () => batches.flatMap((b) => b.events);
   return {
     batches,
     paths,
+    runReports,
     fetchImpl,
     events,
     requests: () => events().filter((e) => e.name === "request"),
@@ -79,6 +82,11 @@ beforeAll(async () => {
     hits.set(path, n);
     if (path.startsWith("/forbidden") || (path.startsWith("/flaky") && n <= 2)) {
       res.statusCode = 403;
+      res.end("no");
+      return;
+    }
+    if (path.startsWith("/missing") || path.startsWith("/unavailable")) {
+      res.statusCode = path.startsWith("/missing") ? 404 : 503;
       res.end("no");
       return;
     }
@@ -154,7 +162,7 @@ describe("analytics request lifecycle", () => {
     assertNoUrls(api);
   });
 
-  it("known pages emit recalled events and are never fetched", { timeout: 30_000 }, async () => {
+  it("known pages auto-skipped without a fetch emit skipped events", { timeout: 30_000 }, async () => {
     const api = createFakeApi({ known: () => true });
     vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);
     const handler = vi.fn(async () => {});
@@ -166,9 +174,99 @@ describe("analytics request lifecycle", () => {
     expect(handler).not.toHaveBeenCalled();
     const reqs = api.requests();
     expect(reqs).toHaveLength(3);
-    expect(reqs.every((e) => e.props.outcome === "recalled")).toBe(true);
-    expect(h.collectors[0].labelStats().DETAIL.recalled).toBe(3);
+    expect(reqs.every((e) => e.props.outcome === "skipped")).toBe(true);
+    expect(h.collectors[0].labelStats().DETAIL).toMatchObject({ skipped: 3, recalled: 0 });
     assertNoUrls(api);
+  });
+
+  it("a known page recalled after its fetch emits recalled", { timeout: 30_000 }, async () => {
+    const api = createFakeApi({ known: () => true });
+    vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);
+    const handler = vi.fn(async () => {});
+    const crawler = new CheerioCrawler({ requestHandler: handler }, storage());
+    FetchBrain.enhance(crawler, { apiKey: "fb_test_key", preRecall: false, ...ANALYTICS });
+    await crawler.run([{ url: `${serverUrl}/known/1`, label: "DETAIL" }]);
+
+    expect(hits.size).toBe(1);
+    expect(handler).not.toHaveBeenCalled();
+    const reqs = api.requests();
+    expect(reqs).toHaveLength(1);
+    expect(reqs[0].props.outcome).toBe("recalled");
+    expect(reqs[0].props.recallMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("analytics events carry the run report's run id", { timeout: 30_000 }, async () => {
+    const api = createFakeApi();
+    vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);
+    const crawler = new CheerioCrawler({ requestHandler: async () => {} }, storage());
+    FetchBrain.enhance(crawler, { apiKey: "fb_test_key", recall: false, ...ANALYTICS });
+    await crawler.run([{ url: `${serverUrl}/item/1`, label: "DETAIL" }]);
+
+    expect(api.runReports).toHaveLength(1);
+    const runId = api.runReports[0].runId;
+    expect(typeof runId).toBe("string");
+    expect(api.batches.length).toBeGreaterThan(0);
+    for (const b of api.batches) expect(b.runId).toBe(runId);
+    for (const e of api.events()) expect(e.props.runId).toBe(runId);
+  });
+
+  it("reportRuns off: one stable run id per run, a new one per run()", { timeout: 30_000 }, async () => {
+    const api = createFakeApi();
+    vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);
+    const crawler = new CheerioCrawler({ requestHandler: async () => {} }, storage());
+    FetchBrain.enhance(crawler, { apiKey: "fb_test_key", recall: false, reportRuns: false, ...ANALYTICS });
+    await crawler.run([{ url: `${serverUrl}/item/1`, label: "DETAIL" }, { url: `${serverUrl}/item/2`, label: "DETAIL" }]);
+    const first = new Set(api.events().map((e) => e.props.runId));
+    expect(first.size).toBe(1);
+    expect(api.runReports).toHaveLength(0);
+    const n = api.events().length;
+    await crawler.run([{ url: `${serverUrl}/item/3`, label: "DETAIL" }]);
+    const second = new Set(api.events().slice(n).map((e) => e.props.runId));
+    expect(second.size).toBe(1);
+    expect([...second][0]).not.toBe([...first][0]);
+  });
+
+  const finalFailure = async (path: string, throwMessage?: string) => {
+    const api = createFakeApi();
+    vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);
+    const crawler = new CheerioCrawler(
+      {
+        maxRequestRetries: 1,
+        requestHandler: async () => {
+          if (throwMessage) throw new Error(throwMessage);
+        },
+      },
+      storage(),
+    );
+    FetchBrain.enhance(crawler, { apiKey: "fb_test_key", recall: false, ...ANALYTICS });
+    await crawler.run([{ url: `${serverUrl}${path}`, label: "DETAIL" }]);
+    const reqs = api.requests();
+    expect(reqs).toHaveLength(1);
+    return { props: reqs[0].props, stats: h.collectors[0].labelStats().DETAIL };
+  };
+
+  it("a final 404 is failed, with no blockType", { timeout: 30_000 }, async () => {
+    const { props, stats } = await finalFailure("/missing/1", "not here");
+    expect(props).toMatchObject({ outcome: "failed", statusCode: 404, blockedAttempts: 0 });
+    expect(props).not.toHaveProperty("blockType");
+    expect(stats).toMatchObject({ failed: 1, blocked: 0, blockedAttempts: 0 });
+  });
+
+  it("a final timeout is failed", { timeout: 30_000 }, async () => {
+    const { props } = await finalFailure("/item/1", "Navigation timeout of 30000 ms exceeded");
+    expect(props).toMatchObject({ outcome: "failed", blockedAttempts: 0 });
+    expect(props).not.toHaveProperty("blockType");
+  });
+
+  it("a 503 is blocked with blockType 503", { timeout: 30_000 }, async () => {
+    const { props, stats } = await finalFailure("/unavailable/1");
+    expect(props).toMatchObject({ outcome: "blocked", blockType: "503", statusCode: 503, blockedAttempts: 2 });
+    expect(stats).toMatchObject({ blocked: 1, blockedAttempts: 2 });
+  });
+
+  it("a captcha handler error is blocked with blockType captcha", { timeout: 30_000 }, async () => {
+    const { props } = await finalFailure("/item/1", "captcha required");
+    expect(props).toMatchObject({ outcome: "blocked", blockType: "captcha", statusCode: 200, blockedAttempts: 2 });
   });
 
   it("a handler that always throws emits one failed event with retries; failedRequestHandler still runs", {
