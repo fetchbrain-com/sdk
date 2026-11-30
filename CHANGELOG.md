@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-11-30
+
+### Added
+- `AskResponse.credits`: the Ask credits an ask used.
+- `AskResponse.fallback`: why `model` isn't the one you asked for — `"busy"` or
+  `"unavailable"` (the default model answered, at its own credits), or
+  `"provider_error"` when your linked model (`model: "byok"`) didn't answer.
+- `AskResponse.code` with `fallback: "provider_error"`: `BYOK_KEY_INVALID`,
+  `BYOK_PROVIDER_BUSY` or `BYOK_PROVIDER_FAILED`. The `sources` are still returned.
+
 ## [0.10.0] - 2026-11-29
 
 ### Added
