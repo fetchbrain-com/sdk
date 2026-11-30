@@ -45,7 +45,8 @@ export interface RequestRecord {
   bytes?: number;
   blockType?: string;
   blockedAttempts?: number;
-  context?: Record<string, string | number>;
+  /** Context, or a thunk evaluated only when the event is kept (after sampling). */
+  context?: Record<string, string | number> | (() => Record<string, string | number> | undefined);
 }
 
 // Log-bucket histogram: 32 buckets from 1 ms to 120 s. Bucket k holds values ≤ R^k.
@@ -303,6 +304,16 @@ export class Collector {
     // Counted above whatever the sampling decision: labelStats() stays exact.
     const keep = this.sampleRequest(p.outcome);
     if (keep === 0) return;
+    let context: Record<string, string | number> | undefined;
+    if (typeof p.context === 'function') {
+      try {
+        context = p.context();
+      } catch {
+        context = undefined;
+      }
+    } else {
+      context = p.context;
+    }
 
     const event: AnalyticsEvent = {
       name: 'request',
@@ -318,7 +329,7 @@ export class Collector {
         bytes: p.bytes,
         blockType: p.blockType,
         blockedAttempts,
-        context: p.context,
+        context,
         // Absent weight = 1 (every non-sampled event).
         weight: keep === 1 ? undefined : keep,
         ...this.props(p.label),

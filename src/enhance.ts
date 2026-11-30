@@ -313,7 +313,7 @@ const recordCount = (data: unknown): number => (Array.isArray(data) ? data.lengt
 /** The client attached as `crawler.fetchBrain`, with `capture()` for custom analytics events. */
 export type EnhancedClient = FetchBrainClient & { capture: CaptureFn };
 
-/** Label of an enqueued child request; "default" when it has none. Never throws. */
+/** Label of an enqueued child request; "_nolabel" when it has none. Never throws. */
 function childLabelOf(r: unknown): string {
   if (!r || typeof r !== "object") return DEFAULT_CHILD_LABEL;
   try {
@@ -664,7 +664,8 @@ export class FetchBrain {
         bytes: a.bytes,
         blockType,
         blockedAttempts,
-        context: contextFor(c, a, request),
+        // Evaluated only if the event survives sampling.
+        context: () => contextFor(c, a, request),
       });
     };
     /** A handler-path final outcome (scraped / recalled / bypassed). */
@@ -757,8 +758,38 @@ export class FetchBrain {
      * Fan-out: wrap this handler call's `enqueueLinks` and `addRequests` to count
      * children per child label. Child requests are never modified, results and
      * errors pass through unchanged, and counting never throws into the handler.
+     *
+     * Aggregated per handler call: every enqueue call merges into one tally, and
+     * the returned flush() (called once the handler settles) sends one `enqueued`
+     * event per child label. Children counted after that (an enqueue the handler
+     * didn't await, or a lazy list Crawlee drains in the background) are sent when
+     * that enqueue call finishes.
      */
-    const wrapFanOut = (context: RequestHandlerContext, parentLabel: string) => {
+    const wrapFanOut = (context: RequestHandlerContext, parentLabel: string): (() => void) => {
+      const handlerTally: FanOutTally = new Map();
+      let late: FanOutTally | undefined; // children counted after flush()
+      let flushed = false;
+      const merge = (t: FanOutTally) => {
+        const into = flushed ? (late ??= new Map()) : handlerTally;
+        for (const [label, [added, already]] of t) tallyAdd(into, label, added, already);
+      };
+      /** End of one enqueue call: after flush(), send what it counted late. */
+      const settle = () => {
+        if (flushed && late && late.size > 0) {
+          const t = late;
+          late = undefined;
+          emitTally(parentLabel, t);
+        }
+      };
+      const flush = () => {
+        if (flushed) return;
+        flushed = true;
+        try {
+          emitTally(parentLabel, handlerTally);
+        } catch (analyticsErr) {
+          logger.debug(`Analytics skipped: ${analyticsErr}`);
+        }
+      };
       const origLinks = context.enqueueLinks;
       if (typeof origLinks === "function") {
         context.enqueueLinks = async function (this: unknown, options?: Record<string, unknown>) {
@@ -824,7 +855,8 @@ export class FetchBrain {
                   }
                 }
               }
-              emitTally(parentLabel, tally);
+              merge(tally);
+              settle();
             }
           } catch (analyticsErr) {
             logger.debug(`Analytics skipped: ${analyticsErr}`);
@@ -844,7 +876,8 @@ export class FetchBrain {
             try {
               const tally: FanOutTally = new Map();
               for (const r of requests) tallyAdd(tally, childLabelOf(r), 1, 0);
-              emitTally(parentLabel, tally);
+              merge(tally);
+              settle();
             } catch (analyticsErr) {
               logger.debug(`Analytics skipped: ${analyticsErr}`);
             }
@@ -858,14 +891,13 @@ export class FetchBrain {
           ) {
             return origAdd.call(this, requests, options);
           }
-          // Lazy input: count children as Crawlee pulls them (it may add the tail in
-          // the background), and report once the input is exhausted or abandoned.
-          const tally: FanOutTally = new Map();
+          // Lazy input: count children as Crawlee pulls them into the handler's tally;
+          // whatever it pulls after the handler settled is sent on exhaustion.
           async function* counted() {
             try {
               for await (const r of requests as AsyncIterable<unknown>) {
                 try {
-                  tallyAdd(tally, childLabelOf(r), 1, 0);
+                  tallyAdd(flushed ? (late ??= new Map()) : handlerTally, childLabelOf(r), 1, 0);
                 } catch {
                   // analytics never affects the enqueue
                 }
@@ -873,7 +905,7 @@ export class FetchBrain {
               }
             } finally {
               try {
-                emitTally(parentLabel, tally);
+                settle();
               } catch {
                 // analytics never affects the enqueue
               }
@@ -882,6 +914,7 @@ export class FetchBrain {
           return origAdd.call(this, counted(), options);
         };
       }
+      return flush;
     };
     /**
      * `crawler.fetchBrain.capture` / `context.brain.capture`: inside a handler of this
@@ -930,7 +963,7 @@ export class FetchBrain {
               return res;
             };
           }
-          wrapFanOut(context, aLabel);
+          const flushFanOut = wrapFanOut(context, aLabel);
           const bypassContext: RequestContext = {
             request: buildRawRequest(request as Record<string, unknown>),
             client,
@@ -941,9 +974,13 @@ export class FetchBrain {
             capture: captureFor(context, request as AnalyticsRequest, aLabel),
             records: (n) => noteRecords(aLabel, n),
           };
-          await asyncContext.run(bypassContext, async () => {
-            await originalHandler.call(crawler, context);
-          });
+          try {
+            await asyncContext.run(bypassContext, async () => {
+              await originalHandler.call(crawler, context);
+            });
+          } finally {
+            flushFanOut();
+          }
         } else {
           await originalHandler.call(crawler, context);
         }
@@ -1157,7 +1194,7 @@ export class FetchBrain {
             return res;
           };
         }
-        if (collector) wrapFanOut(context, aLabel);
+        const flushFanOut = collector ? wrapFanOut(context, aLabel) : undefined;
 
         // Run handler with async context (for Dataset.pushData interception)
         const requestContext: RequestContext = {
@@ -1182,6 +1219,7 @@ export class FetchBrain {
           throw handlerErr;
         } finally {
           if (analyticsOn) handlerMs = msSince(h0);
+          flushFanOut?.(); // one `enqueued` per child label for this handler call
         }
 
         // Once per request, and only once its handler succeeded: a retry never

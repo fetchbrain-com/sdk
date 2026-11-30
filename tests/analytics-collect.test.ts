@@ -238,6 +238,28 @@ describe("fan-out", () => {
     expect(stats.DETAIL.requests).toBe(3);
   });
 
+  it("several enqueue calls in one handler are one enqueued event per child label", { timeout: 30_000 }, async () => {
+    const api = useApi();
+    const crawler = new CheerioCrawler(
+      {
+        requestHandler: async ({ request, addRequests, enqueueLinks }) => {
+          if (request.label !== "LIST") return;
+          await addRequests([1, 2].map((i) => ({ url: `${serverUrl}/x/${i}`, label: "DETAIL" })));
+          await addRequests([{ url: `${serverUrl}/x/3`, label: "DETAIL" }, `${serverUrl}/y/1`]);
+          await enqueueLinks({ label: "DETAIL", selector: "a" });
+        },
+      },
+      storage(),
+    );
+    FetchBrain.enhance(crawler, { apiKey: "fb_test_key", ...ANALYTICS });
+    await crawler.run([{ url: `${serverUrl}/links/1`, label: "LIST" }]);
+    const enq = api.named("enqueued");
+    expect(enq).toHaveLength(2);
+    expect(enq.find((e) => e.props.childLabel === "DETAIL")!.props).toMatchObject({ label: "LIST", count: 6, alreadyQueued: 0 });
+    expect(enq.find((e) => e.props.childLabel === "_nolabel")!.props).toMatchObject({ label: "LIST", count: 1, alreadyQueued: 0 });
+    expect(h.collectors[0].labelStats().LIST.enqueued).toEqual({ DETAIL: 6, _nolabel: 1 });
+  });
+
   it("enqueueLinks with a transformRequestFunction counts each child under its own label", {
     timeout: 30_000,
   }, async () => {
@@ -376,9 +398,9 @@ describe("run config", () => {
     expect(JSON.stringify(api.batches)).not.toContain("u1");
   });
 
-  it("no salt: client is omitted", { timeout: 30_000 }, async () => {
+  it("no salt (empty or missing config): client is omitted", { timeout: 30_000 }, async () => {
     process.env.APIFY_USER_ID = "u1";
-    const api = useApi();
+    const api = useApi({ config: () => ({ enabled: true }) });
     const crawler = new CheerioCrawler({ requestHandler: async () => {} }, storage());
     FetchBrain.enhance(crawler, { apiKey: "fb_test_key", ...ANALYTICS });
     await crawler.run([{ url: `${serverUrl}/item/1` }]);
@@ -475,6 +497,29 @@ describe("sampling", () => {
     expect(failed).toHaveLength(100);
     for (const f of failed) expect((f.props as any).weight).toBeUndefined();
     expect(c.labelStats().D).toMatchObject({ requests: 50_000, scraped: 49_900, failed: 100 });
+  });
+
+  it("the context thunk runs only for events kept after sampling", () => {
+    const pushed: AnalyticsEvent[] = [];
+    const queue = { push: (e: AnalyticsEvent) => pushed.push(e), sampleRate: 1, setBeforeFlush: () => {} };
+    let now = 0;
+    const c = new Collector(
+      queue as any,
+      { runId: "r", crawlerType: "x", sdkVersion: "0", platform: "other" },
+      { now: () => now, random: mulberry32(3) },
+    );
+    let calls = 0;
+    const context = () => {
+      calls++;
+      return { k: "v" };
+    };
+    for (let i = 0; i < 20_000; i++) {
+      now += 1;
+      c.request({ label: "D", outcome: "scraped", retries: 0, url: "http://x.test/", context });
+    }
+    expect(pushed.length).toBeLessThan(15_000);
+    expect(calls).toBe(pushed.length);
+    expect((pushed[pushed.length - 1].props as any).context).toEqual({ k: "v" });
   });
 
   it("a startup burst below 200 requests is never sampled", () => {
