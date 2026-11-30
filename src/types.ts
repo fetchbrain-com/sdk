@@ -103,7 +103,7 @@ export interface FetchBrainConfig {
    * came back empty or failed. It contains exactly: the run id, start and end
    * timestamps, scraped/learned/recalled counts, per-label page counts
    * (scraped/empty/failed), and the build id only with `refreshOnRebuild`.
-   * No URLs or data. Default: true. Set false to disable. Separate from telemetry.
+   * No URLs or data. Default: true. Set false to disable.
    */
   reportRuns?: boolean;
 
@@ -133,8 +133,7 @@ export interface FetchBrainConfig {
    * never be remembered: unlike `alwaysRun` (which still recalls + can learn), these skip the
    * recall network round-trip and the learn write altogether, removing per-request overhead for
    * requests whose data is not worth remembering. Matches the request `label` (unlabeled = "default").
-   * A label listed in both `skipLabels` and `alwaysRun` is bypassed. Bypassed requests are also
-   * excluded from telemetry.
+   * A label listed in both `skipLabels` and `alwaysRun` is bypassed.
    */
   skipLabels?: string[];
 
@@ -227,13 +226,6 @@ export interface FetchBrainConfig {
    * Circuit breaker configuration for stability
    */
   circuitBreaker?: Partial<CircuitBreakerConfig>;
-
-  /**
-   * Telemetry configuration — opt-in, pseudonymous (sent with your API key).
-   * Helps improve proxy recommendations, detect blocks, optimize configs.
-   * Default: disabled. See the README "Telemetry (opt-in)" section for every field sent.
-   */
-  telemetry?: TelemetryConfig;
 }
 
 /**
@@ -386,81 +378,4 @@ export interface Logger {
   info: (message: string, ...args: unknown[]) => void;
   warn: (message: string, ...args: unknown[]) => void;
   error: (message: string, ...args: unknown[]) => void;
-}
-
-// =============================================================================
-// TELEMETRY TYPES
-// =============================================================================
-
-/**
- * Telemetry configuration — opt-in, pseudonymous diagnostics sent with your API key.
- * When enabled, each sub-flag defaults to true.
- */
-export interface TelemetryConfig {
-  /** Enable telemetry collection (default: false — opt-in) */
-  enabled: boolean;
-
-  /** Share performance metrics: timings, retries, status codes, content size (default: true) */
-  sharePerformance?: boolean;
-
-  /** Share proxy info: country, locally-derived type, success (never proxy URL/IP) (default: true) */
-  shareProxyInfo?: boolean;
-
-  /** Share block indicators derived from status codes and error categories (default: true) */
-  shareSitePatterns?: boolean;
-}
-
-/**
- * Telemetry data collected from Crawlee context.
- * No raw URLs, bodies, proxy URLs/IPs or error messages. The hostname, generalized
- * path and request label are sent as-is, linked to your API key.
- */
-export interface TelemetryData {
-  // Request identification
-  domain: string; // URL hostname, plain text, e.g. "shop.example.com"
-  urlHash: string; // First 16 hex chars of an unsalted SHA-256 of the full URL (incl. query)
-  urlPattern?: string; // e.g. "/product/*" — numeric/UUID/20+ char segments replaced; other segments as-is
-
-  // Performance metrics
-  responseTimeMs?: number; // ms from when the SDK starts handling the request (incl. recall) until the handler finishes or the request fails
-  totalTimeMs?: number; // Same span as responseTimeMs
-  statusCode?: number; // HTTP status
-  contentSize?: number; // Response size in bytes
-  retryCount?: number; // Number of retries for this request
-
-  // Proxy information (no proxy URL or IP)
-  proxyCountry?: string; // e.g., "US"
-  proxyType?: string; // "datacenter" | "residential" | "mobile"
-  proxySuccess?: boolean; // Did this proxy work?
-
-  // Session state
-  sessionAge?: number; // Crawlee session usage count (success entries only)
-  sessionErrorScore?: number; // Crawlee session error score
-  cookieCount?: number; // Not currently collected (never populated)
-
-  // Blocking indicators
-  blocked?: boolean; // Request was blocked
-  blockType?: string; // "captcha" | "403" | "429" | "timeout"
-
-  // Crawler metadata
-  crawlerType?: string; // "cheerio" | "playwright" | "puppeteer"
-  requestLabel?: string; // Developer-defined label
-
-  // Timestamps
-  timestamp: string; // ISO timestamp
-}
-
-/**
- * Telemetry request to the API
- */
-export interface TelemetryRequest {
-  entries: TelemetryData[];
-}
-
-/**
- * Telemetry response from the API
- */
-export interface TelemetryResponse {
-  received: number;
-  status: "success" | "partial" | "error";
 }

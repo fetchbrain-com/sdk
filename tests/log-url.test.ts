@@ -14,7 +14,6 @@ vi.mock("../src/client", () => {
       learn: mockLearn,
       waitForLearnRoom: vi.fn().mockResolvedValue(true),
       stats: vi.fn(),
-      sendTelemetry: vi.fn(),
       getConfig: () => ({}),
     })),
     setScrapeContext: vi.fn(),

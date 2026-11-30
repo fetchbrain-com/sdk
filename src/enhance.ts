@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "async_hooks";
 import { randomUUID } from "crypto";
-import type { DriftItem, FetchBrainConfig, LearnedData, Logger, RawRequest, RecallResult, TelemetryData } from "./types";
+import type { DriftItem, FetchBrainConfig, LearnedData, Logger, RawRequest, RecallResult } from "./types";
 import {
   FetchBrainClient,
   setScrapeContext,
@@ -9,7 +9,6 @@ import {
 } from "./client";
 import { createLogger } from "./logger";
 import { getPlatformBuildId } from "./native-context";
-import { collectTelemetry, TelemetryBuffer } from "./telemetry";
 
 /**
  * Async context for tracking current request
@@ -347,22 +346,6 @@ export class FetchBrain {
     // recall:false (observe): never recall or skip — every page runs and is learned.
     const observe = config.recall === false;
 
-    // Telemetry is OPT-IN (`telemetry: { enabled: true }`); off otherwise. When on it
-    // is pseudonymous — sent with the API key — see README "Telemetry (opt-in)".
-    const telemetryConfig = config.telemetry ?? { enabled: false };
-
-    // Telemetry buffer - automatically flushes to API
-    const telemetryBuffer = new TelemetryBuffer({
-      maxSize: 50,
-      flushInterval: 30000,
-      onFlush: async (entries: TelemetryData[]) => {
-        if (telemetryConfig.enabled) {
-          await client.sendTelemetry(entries);
-          logger.debug(`Telemetry: sent ${entries.length} entries`);
-        }
-      },
-    });
-
     // Run stats tracking
     const runStats = {
       totalRequests: 0,
@@ -490,7 +473,6 @@ export class FetchBrain {
       const { request } = context;
       const url = request.url;
       const label = request.label;
-      const startTime = Date.now();
 
       // Track request
       runStats.totalRequests++;
@@ -755,93 +737,12 @@ export class FetchBrain {
           pendingLearns.add(pending);
           void pending.finally(() => pendingLearns.delete(pending));
         }
-
-        // Collect telemetry (if enabled) - behind the scenes
-        if (telemetryConfig.enabled) {
-          try {
-            const telemetry = await collectTelemetry(
-              {
-                request: {
-                  url: url,
-                  retryCount: (request as any).retryCount,
-                  label: label,
-                  userData: request.userData,
-                },
-                response: {
-                  statusCode:
-                    (context as any).response?.statusCode ||
-                    (context as any).response?.status,
-                },
-                proxyInfo: (context as any).proxyInfo
-                  ? {
-                      url: (context as any).proxyInfo.url,
-                      hostname: (context as any).proxyInfo.hostname,
-                      countryCode: (context as any).proxyInfo.countryCode,
-                    }
-                  : undefined,
-                session: (context as any).session
-                  ? {
-                      errorScore: (context as any).session.errorScore,
-                      usageCount: (context as any).session.usageCount,
-                    }
-                  : undefined,
-                crawler: {
-                  constructor: { name: crawlerType },
-                },
-              },
-              {
-                startTime,
-                endTime: Date.now(),
-                responseTime: Date.now() - startTime,
-                contentSize: (context as any).response?.body?.length,
-              },
-              telemetryConfig,
-            );
-
-            if (telemetry) {
-              telemetryBuffer.add(telemetry);
-            }
-          } catch (err) {
-            // Telemetry errors should never affect scraping
-            logger.debug(`Telemetry collection error: ${err}`);
-          }
-        }
       } catch (err) {
         // The handler failed after its stashed payload was consumed — put it back
         // so a Crawlee retry is served from the stash instead of a fallback recall
         // (which, if the API is also degraded, would discard available data).
         if (consumedStash) {
           stashSet(stashKey(rawRequest), consumedStash);
-        }
-        // On error, still collect telemetry with error info
-        if (telemetryConfig.enabled) {
-          try {
-            const telemetry = await collectTelemetry(
-              {
-                request: {
-                  url: url,
-                  retryCount: (request as any).retryCount,
-                  label: label,
-                },
-                crawler: {
-                  constructor: { name: crawlerType },
-                },
-              },
-              {
-                startTime,
-                endTime: Date.now(),
-                responseTime: Date.now() - startTime,
-              },
-              telemetryConfig,
-              err instanceof Error ? err : new Error(String(err)),
-            );
-
-            if (telemetry) {
-              telemetryBuffer.add(telemetry);
-            }
-          } catch {
-            // Ignore telemetry errors
-          }
         }
         throw err; // Re-throw original error
       } finally {
@@ -855,7 +756,7 @@ export class FetchBrain {
     crawlerAny[handlerKey!] = wrappedHandler;
     logger.debug(`Wrapped ${handlerKey}`);
 
-    // Wrap the run method to flush telemetry and print summary when crawl completes
+    // Wrap the run method to flush pending learns and print summary when crawl completes
     if (typeof crawlerAny.run === "function") {
       const originalRun = crawlerAny.run.bind(crawlerAny);
       crawlerAny.run = async (...args: unknown[]) => {
@@ -887,12 +788,6 @@ export class FetchBrain {
           await client.flushLearnBatch();
           // Let each learn's result land in runStats before the summary prints.
           await Promise.allSettled([...pendingLearns]);
-
-          // Flush telemetry buffer when crawl completes
-          if (telemetryConfig.enabled) {
-            logger.debug("Telemetry: flushing on crawl complete");
-            await telemetryBuffer.stop();
-          }
 
           // Print run summary
           const duration = ((Date.now() - runStats.startTime) / 1000).toFixed(

@@ -8,9 +8,6 @@ import type {
   RecallResult,
   AskResponse,
   Logger,
-  TelemetryData,
-  TelemetryRequest,
-  TelemetryResponse,
   RawRequest,
   BatchConfig,
   LearnedData,
@@ -232,7 +229,6 @@ export class FetchBrainClient {
       debug: config.debug || false,
       extractForLearning: config.extractForLearning,
       learnUrlField: config.learnUrlField,
-      telemetry: config.telemetry ?? { enabled: false }, // opt-in
       batch: config.batch,
       circuitBreaker: config.circuitBreaker,
       skipLabels: config.skipLabels, // enhance-only; stored so getConfig() round-trips
@@ -840,38 +836,5 @@ export class FetchBrainClient {
 
   async flushLearnBatch(): Promise<void> {
     await this.learnBatcher.forceFlush();
-  }
-
-  /**
-   * Send telemetry data to the API
-   * This is fire-and-forget - failures are silently ignored
-   */
-  async sendTelemetry(entries: TelemetryData[]): Promise<void> {
-    if (!this.config.telemetry?.enabled || entries.length === 0) {
-      return;
-    }
-
-    try {
-      await this.makeRequest<TelemetryResponse>("/v1/telemetry", {
-        method: "POST",
-        body: JSON.stringify({ entries } satisfies TelemetryRequest),
-      });
-    } catch {
-      // Telemetry failures are silent - don't affect scraper
-    }
-  }
-
-  /**
-   * Check if telemetry is enabled
-   */
-  isTelemetryEnabled(): boolean {
-    return this.config.telemetry?.enabled ?? false;
-  }
-
-  /**
-   * Get telemetry config
-   */
-  getTelemetryConfig() {
-    return this.config.telemetry;
   }
 }

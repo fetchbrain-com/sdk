@@ -18,7 +18,6 @@ vi.mock("../src/client", async (orig) => {
       learn: m.learn,
       waitForLearnRoom: vi.fn().mockResolvedValue(true),
       flushLearnBatch: vi.fn().mockResolvedValue(undefined),
-      sendTelemetry: vi.fn(),
       getChangeStats: m.getChangeStats,
       reportRun: m.reportRun,
       recallBulk: m.recallBulk,
