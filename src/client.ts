@@ -811,7 +811,11 @@ export class FetchBrainClient {
       } else if (error instanceof ApiError) {
         if (error.status === 429) {
           // Rate limited: the queue keeps the batch and resends it after the pause.
-          const waitSec = error.retryAfterSec && error.retryAfterSec > 0 ? error.retryAfterSec : ANALYTICS_RATE_LIMIT_PAUSE_SEC;
+          const hinted = error.retryAfterSec;
+          const waitSec =
+            typeof hinted === "number" && Number.isFinite(hinted) && hinted > 0
+              ? Math.min(Math.max(hinted, 1), 3600)
+              : ANALYTICS_RATE_LIMIT_PAUSE_SEC;
           return { pauseUntil: Date.now() + waitSec * 1000, retry: true };
         } else if (TERMINAL_ANALYTICS_STATUSES.has(error.status)) {
           this.logger.debug("Analytics batch refused:", error);

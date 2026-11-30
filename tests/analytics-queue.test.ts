@@ -225,6 +225,38 @@ describe('AnalyticsQueue', () => {
     await q.stop();
   });
 
+  it('a batch rate limited past the batch age limit is dropped and counted', async () => {
+    const send = vi.fn(async () => ({ pauseUntil: Date.now() + 60_000, retry: true }));
+    const q = new AnalyticsQueue(send, { compress, maxBatchAgeMs: 300_000 });
+    q.start();
+    q.push(ev(1));
+    q.push(ev(2));
+    await settle(30_000);
+    for (let i = 0; i < 6; i++) await settle(60_000);
+    expect(q.dropped).toBe(2);
+    expect(q.size).toBe(0);
+    const calls = send.mock.calls.length;
+    await settle(120_000);
+    expect(send.mock.calls.length).toBe(calls); // nothing left to resend
+    await q.stop();
+  });
+
+  it('carried extras stay bounded to one batch; the excess is counted as dropped', async () => {
+    const q = new AnalyticsQueue(async () => ({}), { compress, maxBatch: 10 });
+    let k = 0;
+    let calls = 0;
+    const carried: number[] = [];
+    q.setBeforeFlush(() => {
+      carried.push((q as unknown as { carry: unknown[] }).carry.length);
+      return calls++ < 5 ? Array.from({ length: 15 }, () => ev(k++)) : [];
+    });
+    q.start();
+    await settle(30_000);
+    await q.stop();
+    expect(Math.max(...carried)).toBeLessThanOrEqual(10);
+    expect(q.dropped).toBeGreaterThan(0);
+  });
+
   it('a pause past the final flush deadline keeps stop() on time', async () => {
     const send = vi.fn(async () => ({ pauseUntil: Date.now() + 60_000, retry: true }));
     const q = new AnalyticsQueue(send, { compress });

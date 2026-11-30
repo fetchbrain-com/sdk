@@ -120,7 +120,7 @@ export class AnalyticsQueue {
   private abort: AbortController | undefined;
   private current: Job | undefined;
   private beforeFlush: (() => AnalyticsEvent[]) | undefined;
-  /** Extras that did not fit the previous batch (pathological label counts). */
+  /** Extras that did not fit the previous batch (pathological label counts); at most maxBatch. */
   private carry: AnalyticsEvent[] = [];
 
   constructor(
@@ -277,7 +277,7 @@ export class AnalyticsQueue {
         this.carry = [];
       }
       if (extras.length > this.maxBatch) {
-        this.carry = extras.slice(this.maxBatch);
+        this.setCarry(extras.slice(this.maxBatch));
         extras = extras.slice(0, this.maxBatch);
       }
       const n = Math.min(this.size, this.maxBatch - extras.length);
@@ -298,10 +298,10 @@ export class AnalyticsQueue {
       this.cut = built.k < batch.length;
       if (built.k < n) {
         // Cut inside the ring part: later ring events stay queued, every extra waits in carry.
-        this.carry = extras.concat(this.carry);
+        this.setCarry(extras.concat(this.carry));
         job = { seq, batch: batch.slice(0, built.k), b0, n: built.k, attempts: 0, firstAt: Date.now(), json: built.json };
       } else {
-        if (built.k < batch.length) this.carry = extras.slice(built.k - n).concat(this.carry);
+        if (built.k < batch.length) this.setCarry(extras.slice(built.k - n).concat(this.carry));
         job = { seq, batch: batch.slice(0, built.k), b0, n, attempts: 0, firstAt: Date.now(), json: built.json };
       }
     }
@@ -356,7 +356,14 @@ export class AnalyticsQueue {
 
     if (result.retry) {
       if (typeof result.pauseUntil === 'number') this.pause(result.pauseUntil);
-      this.pending = job; // resent as-is (same seq and bytes) after the pause
+      if (Date.now() - job.firstAt >= this.maxBatchAgeMs) {
+        // Rate limited for longer than a failing batch may live: give it up, counted.
+        this.dropped += job.batch.length;
+        this.pending = undefined;
+        this.consume(job.b0, job.n);
+      } else {
+        this.pending = job; // resent as-is (same seq and bytes) after the pause
+      }
       return false; // flush() schedules the resend at pausedUntil
     }
 
@@ -395,6 +402,16 @@ export class AnalyticsQueue {
     }
     const json = envelope.slice(0, at) + '[' + parts.join(',') + ']' + envelope.slice(at + EVENTS_MARK_JSON.length);
     return { json, k: parts.length };
+  }
+
+  /** Extras waiting for a later batch, bounded to one batch (the oldest beyond it drop, counted). */
+  private setCarry(events: AnalyticsEvent[]): void {
+    const over = events.length - this.maxBatch;
+    if (over > 0) {
+      this.dropped += over;
+      events = events.slice(over);
+    }
+    this.carry = events;
   }
 
   private consume(b0: number, n: number): void {

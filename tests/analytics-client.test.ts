@@ -53,6 +53,14 @@ describe("analytics client methods", () => {
     const bare = await c.postAnalyticsEvents(body, "r");
     expect(bare?.retry).toBe(true); // no Retry-After: a default pause, still a retry
     expect(bare?.pauseUntil).toBeGreaterThan(Date.now());
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 429, headers: { "Retry-After": "999999" } })));
+    const huge = await c.postAnalyticsEvents(body, "r");
+    expect(huge?.retry).toBe(true);
+    expect(huge!.pauseUntil!).toBeLessThanOrEqual(Date.now() + 3_600_000); // clamped to 1 h
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 429, headers: { "Retry-After": "soon" } })));
+    const junk = await c.postAnalyticsEvents(body, "r");
+    expect(junk!.pauseUntil!).toBeGreaterThan(Date.now() + 9_000); // default pause
+    expect(junk!.pauseUntil!).toBeLessThanOrEqual(Date.now() + 10_000);
     vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 500 })));
     expect(await c.postAnalyticsEvents(body, "r")).toBeNull();
   });
