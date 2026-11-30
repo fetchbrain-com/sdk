@@ -18,6 +18,28 @@ export interface QueueOptions {
   maxBatchAttempts?: number;
   /** ...or this long after its first attempt (default 10 min), whichever comes first. */
   maxBatchAgeMs?: number;
+  /** First batch seq (default 0). See startSeqFromEnv. */
+  startSeq?: number;
+}
+
+const MAX_SEQ = 1e12; // the server rejects seq >= 1e12
+
+/**
+ * First seq for a process that may be a restart of the same Apify run (a migration): whole seconds
+ * since the run started, times 1000. A restart T s into the run starts at T*1000, above anything the
+ * previous process reached (<= 1 flush per 30 s). 0 without a valid start timestamp. Never throws.
+ */
+export function startSeqFromEnv(env: NodeJS.ProcessEnv = process.env, now = Date.now()): number {
+  try {
+    const raw = env.APIFY_STARTED_AT || env.ACTOR_STARTED_AT;
+    if (!raw) return 0;
+    const startedAt = Date.parse(raw);
+    if (!Number.isFinite(startedAt)) return 0;
+    const seq = Math.max(0, Math.floor((now - startedAt) / 1000)) * 1000;
+    return Number.isSafeInteger(seq) && seq < MAX_SEQ ? seq : 0;
+  } catch {
+    return 0;
+  }
 }
 
 /** `drop: true` = the server permanently refused this batch (terminal 4xx): discard it. null = retry later. */
@@ -57,7 +79,7 @@ export class AnalyticsQueue {
   private readonly compress: (json: string) => Promise<Uint8Array>;
   private readonly maxBatchAttempts: number;
   private readonly maxBatchAgeMs: number;
-  private nextSeq = 0;
+  private nextSeq: number;
   // A batch whose send failed: retried as-is with the same seq so the server overwrites one chunk.
   private pending: Job | undefined;
 
@@ -83,6 +105,9 @@ export class AnalyticsQueue {
     private readonly send: Send,
     opts: QueueOptions = {},
   ) {
+    const startSeq = opts.startSeq;
+    this.nextSeq =
+      typeof startSeq === 'number' && Number.isSafeInteger(startSeq) && startSeq >= 0 && startSeq < MAX_SEQ ? startSeq : 0;
     this.maxBatch = opts.maxBatch ?? 250;
     this.flushMs = opts.flushMs ?? 30_000;
     this.capacity = opts.capacity ?? 10_000;

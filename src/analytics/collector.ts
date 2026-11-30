@@ -10,7 +10,7 @@ import type { CustomStats, PatternStats } from './aggregates';
 
 export type { CustomStats, PatternStats } from './aggregates';
 
-export { AnalyticsQueue } from './queue';
+export { AnalyticsQueue, startSeqFromEnv } from './queue';
 
 declare const __FB_SDK_VERSION__: string | undefined;
 /** Injected at build time by tsup (and vitest) from package.json. */

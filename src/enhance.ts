@@ -1429,7 +1429,11 @@ export class FetchBrain {
               const scraper = client.getScraperName();
               analyticsQueue = new mod.AnalyticsQueue(
                 (gz, signal) => client.postAnalyticsEvents(gz, analyticsRunId, signal),
-                { wrap: (events, seq) => ({ runId: analyticsRunId, scraper, seq, events }) },
+                {
+                  wrap: (events, seq) => ({ runId: analyticsRunId, scraper, seq, events }),
+                  // Unique across Apify migrations: a restarted process must not reuse the earlier seqs.
+                  startSeq: mod.startSeqFromEnv(),
+                },
               );
               if (cfg) {
                 if (Number.isFinite(cfg.sampleRate) && cfg.sampleRate > 0 && cfg.sampleRate <= 1) {

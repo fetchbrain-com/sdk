@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { AnalyticsQueue } from '../src/analytics/queue';
+import { AnalyticsQueue, startSeqFromEnv } from '../src/analytics/queue';
 import type { AnalyticsEvent } from '../src/analytics/events';
 
 const ev = (seq: number): AnalyticsEvent => ({
@@ -371,5 +371,50 @@ describe('AnalyticsQueue', () => {
     await settle();
     expect(send.mock.calls.length).toBeGreaterThanOrEqual(8);
     await q.stop();
+  });
+});
+
+describe('analytics seq across Apify migrations', () => {
+  const NOW = Date.parse('2026-11-30T12:00:00.000Z');
+  const iso = (agoS: number) => new Date(NOW - agoS * 1000).toISOString();
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'Date'] });
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it('startSeqFromEnv: run started 312 s ago -> 312000', () => {
+    expect(startSeqFromEnv({ APIFY_STARTED_AT: iso(312) }, NOW)).toBe(312000);
+    expect(startSeqFromEnv({ ACTOR_STARTED_AT: iso(312) }, NOW)).toBe(312000);
+  });
+  it('startSeqFromEnv: no timestamp, invalid, future or absurd -> 0', () => {
+    expect(startSeqFromEnv({}, NOW)).toBe(0);
+    expect(startSeqFromEnv({ APIFY_STARTED_AT: 'not-a-date' }, NOW)).toBe(0);
+    expect(startSeqFromEnv({ APIFY_STARTED_AT: iso(-60) }, NOW)).toBe(0);
+    expect(startSeqFromEnv({ APIFY_STARTED_AT: '0001-01-01T00:00:00Z' }, NOW)).toBe(0);
+  });
+
+  it('the first batch uses startSeq and later batches increment', async () => {
+    const seqs: number[] = [];
+    const q = new AnalyticsQueue(async () => ({}), {
+      compress,
+      startSeq: 312000,
+      wrap: (events, seq) => { seqs.push(seq); return events; },
+    });
+    q.start();
+    for (let i = 0; i < 500; i++) q.push(ev(i));
+    await settle();
+    expect(seqs).toEqual([312000, 312001]);
+    await q.stop();
+  });
+  it('defaults to 0; an invalid or oversized startSeq falls back to 0', async () => {
+    for (const startSeq of [undefined, -1, NaN, 1e12]) {
+      const seqs: number[] = [];
+      const q = new AnalyticsQueue(async () => ({}), { compress, startSeq, wrap: (e, seq) => { seqs.push(seq); return e; } });
+      q.start();
+      for (let i = 0; i < 250; i++) q.push(ev(i));
+      await settle();
+      expect(seqs).toEqual([0]);
+      await q.stop();
+    }
   });
 });
