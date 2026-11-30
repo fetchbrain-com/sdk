@@ -54,6 +54,46 @@ describe('scrubMessage', () => {
     expect(scrubMessage('connect 2001:db8::1 failed')).toBe('connect <ip> failed');
   });
 
+  it('scrubs letter-only and base64 secrets but keeps identifiers', () => {
+    expect(scrubMessage('tok kQzXvBnMwPtRyLsDfGhJcVaEuIoTgHbN end')).toBe('tok <secret> end');
+    expect(scrubMessage('b dGhpcyBpcyBhIHNlY3JldCB0b2tlbg== x')).toBe('b <secret> x');
+    expect(scrubMessage('ConnectionRefusedError')).toBe('ConnectionRefusedError');
+    expect(scrubMessage('internationalization failed')).toBe('internationalization failed');
+  });
+
+  it('scrubs greedy proxy passwords', () => {
+    for (const input of ['proxy bob:p/ss@px.example.com:8000 x', 'proxy bob:p@ss@host.com x']) {
+      const out = scrubMessage(input);
+      expect(out).toBe('proxy <url> x');
+      expect(out).not.toMatch(/bob|p\/ss|ss@|host/);
+    }
+  });
+
+  it('scrubs any-TLD hosts but keeps file names', () => {
+    expect(scrubMessage('ENOTFOUND shop.example.zw')).toBe('ENOTFOUND <host>');
+    expect(scrubMessage('api.example.museum/x failed')).toBe('<url> failed');
+    expect(scrubMessage('detail.ts:parse')).toBe('detail.ts:parse');
+    expect(scrubMessage('see package.json and e.g. this')).toBe('see package.json and e.g. this');
+  });
+
+  it('scrubs password and cookie values', () => {
+    expect(scrubMessage('password=hunter2 bad')).not.toContain('hunter2');
+    const c = scrubMessage('cookie: sessionid=abcd1234');
+    expect(c).not.toContain('abcd1');
+    expect(c).toBe('<secret>');
+  });
+
+  it('has no catastrophic backtracking on adversarial input', () => {
+    for (const unit of ['a:', 'a@', 'a.', 'a/', 'token ', 'a:a@', 'A']) {
+      const t0 = Date.now();
+      scrubMessage(unit.repeat(Math.ceil(2000 / unit.length)));
+      expect(Date.now() - t0).toBeLessThan(200);
+    }
+    const t0 = Date.now();
+    scrubMessage('token' + ' '.repeat(2000) + 'x');
+    expect(Date.now() - t0).toBeLessThan(200);
+  });
+
   it('caps very long messages', () => {
     expect(scrubMessage('x'.repeat(5000)).length).toBeLessThanOrEqual(500);
   });

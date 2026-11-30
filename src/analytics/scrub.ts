@@ -4,20 +4,34 @@ import { createHash } from 'node:crypto';
 const MAX_MESSAGE = 500;
 
 // Order matters: credentials and URLs first so "https://..." becomes <url>, IPs (with port) before bare numbers.
-const AUTHORITY_RE = /(?<![\w.])[\w.~%+-]+:[^\s@/"'<>]*@[\w.-]+(?::\d{1,5})?/g; // user:pass@host[:port]
+// user:pass@host[:port]; the password is greedy (may hold "@" and "/"), so it ends at the LAST "@" before the host.
+const AUTHORITY_RE = /(?<![\w.])[\w.~%+-]+:[^\s"'<>]*@[\w.-]+(?::\d{1,5})?/g;
 const URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)]+/gi;
 const KEY_RE = /\b(?:apify_api_|sk_live_|sk_test_|gh[pousr]_|xox[baprs]-|fb_[A-Za-z]+_)[A-Za-z0-9_-]{8,}/g;
-const KEYWORD_SECRET_RE = /\b(?:(?:bearer|basic|token|api[-_]?key|authorization)\s*[:=]?\s*)+\S+/gi;
+const KEYWORD_SECRET_RE =
+  /\b(?:(?:bearer|basic|token|api[-_]?key|authorization|auth|password|passwd|pwd|secret|set-cookie|cookie|sessionid|session)(?![A-Za-z])(?:\s*[:=]|\s)\s*)+\S+/gi;
 const JWT_RE = /\beyJ[\w-]*\.[\w-]+(?:\.[\w-]*)?/g;
-const LONG_SECRET_RE = /\b(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{20,}\b/g;
+const LONG_SECRET_RE = /(?<![\w+/=-])[A-Za-z0-9_+/-]{20,}={0,2}(?![\w+/=-])/g;
+const UPPER_RE = /[A-Z]/g;
+
+// A long token run is a secret when it has a digit, base64 chars, many capitals (random mixed case) or is >= 32 chars.
+// Long plain words ("internationalization") and CamelCase identifiers ("ConnectionRefusedError") are kept.
+function isSecretRun(run: string): boolean {
+  if (/[\d+=]/.test(run)) return true;
+  if (run.length >= 32) return true;
+  const uppers = run.match(UPPER_RE)?.length ?? 0;
+  return uppers >= 2 && uppers * 4 > run.length;
+}
 const EMAIL_RE = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 const IP_RE = /\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?(?!\d)/g;
 const IP6_RE =
   /(?<![\w:])(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5}|::[0-9a-f]{1,4})(?![\w:])/gi;
-// Bare dotted hosts: only real-looking TLDs, so "detail.ts" and "e.g." survive.
-const HOST_RE =
-  /(?<![\w@.-])(?:[a-z0-9-]+\.)+(?:com|net|org|io|co|dev|app|ai|info|biz|edu|gov|uk|de|fr|nl|us|ca|au|eu|ru|cn|jp|br|pl|se|ch|cz|xyz|online|site|store|shop|cloud|tv)(?::\d{1,5})?(?![\w-])(\/[^\s"'<>)]*)?/gi;
+// Bare dotted hosts: any alphabetic TLD except code/file extensions, so "detail.ts:parse" and "package.json" survive.
+const HOST_RE = /(?<![\w@.-])(?:[a-z0-9-]+\.)+([a-z]{2,24})(?::\d{1,5})?(?![\w-])(\/[^\s"'<>)]*)?/gi;
+const FILE_EXT = new Set(
+  'ts js mjs cjs json py md lock txt html css yml yaml map tsx jsx log sh toml env'.split(' '),
+);
 const STR_RE = /"[^"\n]*"|`[^`\n]*`|(?<![\w])'[^'\n]*'(?![\w])/g;
 const PATH_RE = /(?<![\w<>.])(?:[A-Za-z]:)?(?:[\\/][\w.@~+-]+){2,}[\\/]?/g;
 // Relative: ./x, ../x, a/b/c, or a/file.ext
@@ -35,10 +49,10 @@ export function scrubMessage(msg: string): string {
     .replace(KEYWORD_SECRET_RE, '<secret>')
     .replace(EMAIL_RE, '<email>')
     .replace(UUID_RE, '<uuid>')
-    .replace(LONG_SECRET_RE, '<secret>')
     .replace(IP_RE, '<ip>')
     .replace(IP6_RE, '<ip>')
-    .replace(HOST_RE, (_m, path) => (path ? '<url>' : '<host>'))
+    .replace(HOST_RE, (m, tld: string, path?: string) => (FILE_EXT.has(tld.toLowerCase()) ? m : path ? '<url>' : '<host>'))
+    .replace(LONG_SECRET_RE, (m) => (isSecretRun(m) ? '<secret>' : m))
     .replace(STR_RE, '<str>')
     .replace(PATH_RE, '<path>')
     .replace(REL_PATH_RE, '<path>')
