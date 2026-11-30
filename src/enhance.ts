@@ -1429,12 +1429,13 @@ export class FetchBrain {
               // The run report's id, so events join that run's report exactly.
               const analyticsRunId = runId;
               const scraper = client.getScraperName();
+              const batchStartSeq = mod.startSeqFromEnv();
               analyticsQueue = new mod.AnalyticsQueue(
                 (gz, signal) => client.postAnalyticsEvents(gz, analyticsRunId, signal),
                 {
                   wrap: (events, seq) => ({ runId: analyticsRunId, scraper, seq, events }),
                   // Unique across Apify migrations: a restarted process must not reuse the earlier seqs.
-                  startSeq: mod.startSeqFromEnv(),
+                  startSeq: batchStartSeq,
                 },
               );
               if (cfg) {
@@ -1457,7 +1458,12 @@ export class FetchBrain {
                   sdkVersion: mod.SDK_VERSION,
                   platform: process.env.APIFY_IS_AT_HOME || process.env.APIFY_ACTOR_ID ? "apify" : "other",
                 },
-                { debug: (msg) => logger.debug(msg) },
+                {
+                  debug: (msg) => logger.debug(msg),
+                  // Event seqs after a migration start above the earlier process's (batch seq
+                  // is whole seconds x 1000, so x 1000 again leaves 1e6 events per second of run).
+                  startSeq: batchStartSeq * 1000,
+                },
               );
               reportClient = clientHash;
               // quota_reached: once per run per cap.

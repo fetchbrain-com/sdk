@@ -5,8 +5,10 @@ describe('sanitizeContext', () => {
   it('keeps at most 3 keys', () => {
     expect(Object.keys(sanitizeContext({ a: 1, b: 2, c: 3, d: 4 })!)).toEqual(['a', 'b', 'c']);
   });
-  it('validates keys; invalid keys still count toward the limit', () => {
-    expect(sanitizeContext({ 'a b': 'x', k1: '1', k2: '2', k3: '3' })).toEqual({ k1: '1', k2: '2' });
+  it('validates keys; invalid keys and values use no slot', () => {
+    // The first 3 valid keys, as the API keeps them: an invalid key uses no slot.
+    expect(sanitizeContext({ 'a b': 'x', k1: '1', k2: '2', k3: '3' })).toEqual({ k1: '1', k2: '2', k3: '3' });
+    expect(sanitizeContext({ a: {}, b: null, k1: '1', k2: '2', k3: '3', k4: '4' })).toEqual({ k1: '1', k2: '2', k3: '3' });
     expect(sanitizeContext({ ['k'.repeat(41)]: 'x', ok: 1 })).toEqual({ ok: 1 });
     expect(sanitizeCustom('e', { ['k'.repeat(41)]: 1, 'bad key': 2, good: 3 })!.props).toEqual({ good: 3 });
   });

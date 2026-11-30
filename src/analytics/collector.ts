@@ -84,6 +84,8 @@ interface ErrorGroup {
 }
 
 export interface CollectorOptions {
+  /** First event seq (default 0): above any seq an earlier process of the same run used. */
+  startSeq?: number;
   /** Clock for the rate window (tests). Default Date.now. */
   now?: () => number;
   /** Uniform [0,1) source for sampling (tests). Default Math.random. */
@@ -216,6 +218,8 @@ export class Collector {
     private readonly base: Omit<BaseProps, 'seq' | 'ts' | 'label'>,
     opts: CollectorOptions = {},
   ) {
+    const start = opts.startSeq;
+    if (typeof start === 'number' && Number.isSafeInteger(start) && start > 0) this.seq = start;
     this.now = opts.now ?? Date.now;
     this.random = opts.random ?? Math.random;
     this.debug = opts.debug ?? (() => {});

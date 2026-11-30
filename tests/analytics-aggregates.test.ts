@@ -59,6 +59,17 @@ describe("Aggregates.request", () => {
   });
 });
 
+describe("Collector event seq", () => {
+  it("starts at startSeq (above an earlier process of the same run), else 0", () => {
+    const pushed: AnalyticsEvent[] = [];
+    const queue = { push: (e: AnalyticsEvent) => pushed.push(e), sampleRate: 1, setBeforeFlush: () => {} };
+    const base = { runId: "r", crawlerType: "x", sdkVersion: "0", platform: "other" as const };
+    new Collector(queue as any, base, { startSeq: 42_000_000 }).capture("e", {});
+    new Collector(queue as any, base).capture("e", {});
+    expect(pushed.map((e) => e.props.seq)).toEqual([42_000_000, 0]);
+  });
+});
+
 describe("Collector label caps", () => {
   it("labels and child labels named _other keep their own counts past the cap", () => {
     const { c } = collector();

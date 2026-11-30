@@ -43,6 +43,7 @@ export type AnalyticsEvent =
 
 const MAX_CONTEXT_KEYS = 3;
 const MAX_CONTEXT_VALUE = 64;
+const MAX_CONTEXT_SCAN = 32;
 const MAX_CUSTOM_PROPS = 10;
 const MAX_CUSTOM_STRING = 200;
 const MAX_NAME = 64;
@@ -76,15 +77,14 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 export function sanitizeContext(raw: unknown): Record<string, string | number> | undefined {
   if (!isPlainObject(raw)) return undefined;
   try {
+    // The first MAX_CONTEXT_KEYS valid entries, as the API keeps them. The scan is bounded
+    // so a huge object costs little on the hot path.
     const out: Record<string, string | number> = {};
     let n = 0;
-    let seen = 0;
+    let scanned = 0;
     for (const key of Object.keys(raw)) {
-      if (n + seen >= MAX_CONTEXT_KEYS) break;
-      if (!KEY_RE.test(key)) {
-        seen++; // invalid keys still use a slot
-        continue;
-      }
+      if (n >= MAX_CONTEXT_KEYS || scanned++ >= MAX_CONTEXT_SCAN) break;
+      if (!KEY_RE.test(key)) continue;
       const v = raw[key];
       if (typeof v === 'string') out[key] = v.slice(0, MAX_CONTEXT_VALUE);
       else if (typeof v === 'number' && Number.isFinite(v)) out[key] = v;
