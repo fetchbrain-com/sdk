@@ -107,6 +107,9 @@ function clampBatch(
  * count against the circuit breaker (client errors are the caller's fault,
  * not the API's — they shouldn't trip degradation for everyone).
  */
+/** 4xx replies that mean this exact batch can never be accepted; any other 4xx is retried. */
+const TERMINAL_ANALYTICS_STATUSES = new Set([400, 413, 415, 422]);
+
 class ApiError extends Error {
   constructor(
     public readonly status: number,
@@ -738,7 +741,7 @@ export class FetchBrainClient {
       } else if (error instanceof ApiError) {
         if (error.status === 429) {
           if (error.retryAfterSec) return { pauseUntil: Date.now() + error.retryAfterSec * 1000 };
-        } else if (error.status !== 401 && error.status !== 403) {
+        } else if (TERMINAL_ANALYTICS_STATUSES.has(error.status)) {
           this.logger.debug("Analytics batch refused:", error);
           return { drop: true };
         }
@@ -888,13 +891,20 @@ export class FetchBrainClient {
       }
 
       if (extra?.lenientBody) {
-        // A 2xx with an empty or non-JSON body is still a success.
+        // Success is an empty body or a JSON object; anything else (HTML from a
+        // proxy, an array, a primitive) is not our API answering, so it is a failure.
         const text = await readBody(response, (r) => r.text());
+        if (response.status === 204 || text.length === 0) return {} as T;
+        let parsed: unknown;
         try {
-          return (text ? JSON.parse(text) : {}) as T;
+          parsed = JSON.parse(text);
         } catch {
-          return {} as T;
+          throw new Error("Unexpected non-JSON reply");
         }
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Unexpected reply shape");
+        }
+        return parsed as T;
       }
       return (await readBody(response, (r) => r.json())) as T;
     } finally {

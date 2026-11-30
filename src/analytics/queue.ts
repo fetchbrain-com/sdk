@@ -12,6 +12,8 @@ export interface QueueOptions {
   finalFlushTimeoutMs?: number;
   /** Builds the serialized payload from a batch and its flush seq. Default: the bare array. */
   wrap?: (events: AnalyticsEvent[], seq: number) => unknown;
+  /** Compressor; default async zlib gzip. Injectable so tests need no real thread-pool work. */
+  compress?: (json: string) => Promise<Uint8Array>;
 }
 
 /** `drop: true` = the server permanently refused this batch (terminal 4xx): discard it. null = retry later. */
@@ -37,6 +39,7 @@ export class AnalyticsQueue {
   private readonly capacity: number;
   private readonly finalFlushTimeoutMs: number;
   private readonly wrap: (events: AnalyticsEvent[], seq: number) => unknown;
+  private readonly compress: (json: string) => Promise<Uint8Array>;
   private nextSeq = 0;
   // A batch whose send failed: retried as-is with the same seq so the server overwrites one chunk.
   private pending: { seq: number; batch: AnalyticsEvent[]; b0: number; n: number } | undefined;
@@ -65,6 +68,7 @@ export class AnalyticsQueue {
     this.flushMs = opts.flushMs ?? 30_000;
     this.capacity = opts.capacity ?? 10_000;
     this.finalFlushTimeoutMs = opts.finalFlushTimeoutMs ?? 2_000;
+    this.compress = opts.compress ?? ((j) => gzipAsync(j));
     this.wrap = opts.wrap ?? ((events) => events);
     this.ring = new Array<AnalyticsEvent | undefined>(this.capacity);
   }
@@ -203,7 +207,7 @@ export class AnalyticsQueue {
 
     let gz: Uint8Array;
     try {
-      gz = await gzipAsync(JSON.stringify(this.wrap(job.batch, job.seq)));
+      gz = await this.compress(JSON.stringify(this.wrap(job.batch, job.seq)));
     } catch {
       if (gen !== this.generation) return false;
       // An unserializable batch would fail forever: discard it.

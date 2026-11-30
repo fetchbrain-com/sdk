@@ -7,8 +7,8 @@ const mk = () => new FetchBrainClient({ apiKey: "fb_test_x", baseUrl: "https://a
 describe("analytics client methods", () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it("empty 2xx (204/202) and non-JSON 2xx are success", async () => {
-    for (const res of [() => new Response(null, { status: 204 }), () => new Response("", { status: 202 }), () => new Response("ok", { status: 200 })]) {
+  it("204 and an empty 2xx body are success", async () => {
+    for (const res of [() => new Response(null, { status: 204 }), () => new Response("", { status: 202 }), () => new Response("", { status: 200 })]) {
       vi.stubGlobal("fetch", vi.fn(async () => res()));
       expect(await mk().postAnalyticsEvents(body, "r")).toEqual({});
     }
@@ -21,6 +21,24 @@ describe("analytics client methods", () => {
     const h = (f.mock.calls[0] as unknown as [string, RequestInit])[1].headers as Record<string, string>;
     expect(h["Content-Encoding"]).toBe("gzip");
     expect(h["X-FB-Run-Id"]).toBeUndefined();
+  });
+
+  it("a non-JSON or non-object 2xx body is a failure (null), not success", async () => {
+    for (const text of ["<html>proxy</html>", "[]", "42", "null"]) {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(text, { status: 200 })));
+      expect(await mk().postAnalyticsEvents(body, "r")).toBeNull();
+    }
+  });
+
+  it("only 400/413/415/422 drop; other 4xx (403, 404, 408, 409, 425) retry", async () => {
+    for (const status of [400, 413, 415, 422]) {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status })));
+      expect(await mk().postAnalyticsEvents(body, "r")).toEqual({ drop: true });
+    }
+    for (const status of [403, 404, 408, 409, 425]) {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status })));
+      expect(await mk().postAnalyticsEvents(body, "r")).toBeNull();
+    }
   });
 
   it("terminal 4xx drops, 429 with Retry-After pauses, 429 without and 5xx return null", async () => {

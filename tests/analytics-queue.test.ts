@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { gunzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { AnalyticsQueue } from '../src/analytics/queue';
 import type { AnalyticsEvent } from '../src/analytics/events';
 
@@ -12,13 +12,11 @@ const ev = (seq: number): AnalyticsEvent => ({
 
 const decode = (gz: Uint8Array) => JSON.parse(gunzipSync(gz).toString()) as AnalyticsEvent[];
 
-// gzip runs on the real thread pool, so wait for it with real polling plus fake-time advances.
+// Compression is injected as an already-resolved promise, so only fake time and microtasks matter.
+const compress = async (json: string) => gzipSync(json);
 async function settle(ms = 0) {
   await vi.advanceTimersByTimeAsync(ms);
-  for (let i = 0; i < 20; i++) {
-    await new Promise<void>((r) => setImmediate(r));
-    await vi.advanceTimersByTimeAsync(0);
-  }
+  await vi.advanceTimersByTimeAsync(0);
 }
 
 describe('AnalyticsQueue', () => {
@@ -29,7 +27,7 @@ describe('AnalyticsQueue', () => {
 
   it('600 pushes: 250 + 250 immediately, 100 at the tick', async () => {
     const sizes: number[] = [];
-    const q = new AnalyticsQueue(async (gz, _s) => { sizes.push(decode(gz).length); return {}; });
+    const q = new AnalyticsQueue(async (gz, _s) => { sizes.push(decode(gz).length); return {}; }, { compress });
     q.start();
     for (let i = 0; i < 600; i++) q.push(ev(i));
     await settle();
@@ -41,7 +39,7 @@ describe('AnalyticsQueue', () => {
 
   it('3 events wait for the tick; an empty buffer sends nothing', async () => {
     const send = vi.fn(async () => ({}));
-    const q = new AnalyticsQueue(send);
+    const q = new AnalyticsQueue(send, { compress });
     q.start();
     for (let i = 0; i < 3; i++) q.push(ev(i));
     await settle(29_000);
@@ -55,7 +53,7 @@ describe('AnalyticsQueue', () => {
 
   it('setBeforeFlush events join the next batch', async () => {
     const batches: AnalyticsEvent[][] = [];
-    const q = new AnalyticsQueue(async (gz, _s) => { batches.push(decode(gz)); return {}; });
+    const q = new AnalyticsQueue(async (gz, _s) => { batches.push(decode(gz)); return {}; }, { compress });
     q.setBeforeFlush(() => [ev(99)]);
     q.start();
     q.push(ev(1));
@@ -65,7 +63,7 @@ describe('AnalyticsQueue', () => {
   });
 
   it('bounded ring: 10,001 pushes with a never-resolving send drops exactly 1', () => {
-    const q = new AnalyticsQueue(() => new Promise(() => {}));
+    const q = new AnalyticsQueue(() => new Promise(() => {}), { compress });
     for (let i = 0; i < 10_001; i++) q.push(ev(i));
     expect(q.dropped).toBe(1);
     expect(q.size).toBeLessThanOrEqual(10_000);
@@ -73,7 +71,7 @@ describe('AnalyticsQueue', () => {
 
   it('failed sends back off instead of looping', async () => {
     const send = vi.fn(async () => { throw new Error('down'); });
-    const q = new AnalyticsQueue(send as never);
+    const q = new AnalyticsQueue(send as never, { compress });
     q.start();
     for (let i = 0; i < 300; i++) q.push(ev(i));
     await settle();
@@ -85,7 +83,7 @@ describe('AnalyticsQueue', () => {
   });
 
   it('stop() with a hanging send resolves within 2000 ms of fake time', async () => {
-    const q = new AnalyticsQueue(() => new Promise(() => {}));
+    const q = new AnalyticsQueue(() => new Promise(() => {}), { compress });
     q.start();
     q.push(ev(1));
     let done = false;
@@ -98,7 +96,7 @@ describe('AnalyticsQueue', () => {
   });
 
   it('timer is unref\'d', () => {
-    const q = new AnalyticsQueue(async () => ({}));
+    const q = new AnalyticsQueue(async () => ({}), { compress });
     q.start();
     const t = (q as unknown as { timer: { hasRef(): boolean } }).timer;
     expect(t.hasRef()).toBe(false);
@@ -107,7 +105,7 @@ describe('AnalyticsQueue', () => {
 
   it('start -> stop -> start still sends a pushed event', async () => {
     const send = vi.fn(async () => ({}));
-    const q = new AnalyticsQueue(send);
+    const q = new AnalyticsQueue(send, { compress });
     q.start();
     await q.stop();
     q.start();
@@ -119,7 +117,7 @@ describe('AnalyticsQueue', () => {
 
   it('server pauseUntil suspends sends; sampleRate hint is kept', async () => {
     const send = vi.fn(async () => ({ pauseUntil: Date.now() + 60_000, sampleRate: 0.5 }));
-    const q = new AnalyticsQueue(send);
+    const q = new AnalyticsQueue(send, { compress });
     q.start();
     q.push(ev(1));
     await settle(30_000);
@@ -141,7 +139,7 @@ describe('AnalyticsQueue', () => {
         payloads.push(JSON.parse(gunzipSync(gz).toString()));
         return fail ? null : {};
       },
-      { wrap: (events, seq) => ({ runId: 'r1', seq, events }) },
+      { compress, wrap: (events, seq) => ({ runId: 'r1', seq, events }) },
     );
     q.start();
     for (let i = 0; i < 250; i++) q.push(ev(i));
@@ -172,7 +170,7 @@ describe('AnalyticsQueue', () => {
       signal = sig;
       return new Promise<null>((r) => { release = r; });
     });
-    const q = new AnalyticsQueue(send as never, { wrap: (events, seq) => ({ seq, events }) });
+    const q = new AnalyticsQueue(send as never, { compress, wrap: (events, seq) => ({ seq, events }) });
     q.start();
     q.push(ev(1));
     await settle(30_000);
@@ -208,7 +206,7 @@ describe('AnalyticsQueue', () => {
       seen.push(decode(gz).map((e) => e.props.seq));
       if (first) { first = false; return { drop: true }; }
       return {};
-    }, { maxBatch: 2 });
+    }, { compress, maxBatch: 2 });
     q.start();
     for (let i = 0; i < 4; i++) q.push(ev(i));
     await settle();
@@ -219,7 +217,7 @@ describe('AnalyticsQueue', () => {
 
   it('clamps a huge pauseUntil to 24 h', async () => {
     const send = vi.fn(async () => ({ pauseUntil: Date.now() + 10 * 365 * 24 * 3600 * 1000 }));
-    const q = new AnalyticsQueue(send);
+    const q = new AnalyticsQueue(send, { compress });
     q.start();
     q.push(ev(1));
     await settle(30_000);
