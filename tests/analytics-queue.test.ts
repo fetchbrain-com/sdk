@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { AnalyticsQueue, startSeqFromEnv } from '../src/analytics/queue';
+import { AnalyticsQueue, MAX_BATCH_BYTES, startSeqFromEnv } from '../src/analytics/queue';
 import type { AnalyticsEvent } from '../src/analytics/events';
 
 const ev = (seq: number): AnalyticsEvent => ({
@@ -176,6 +176,121 @@ describe('AnalyticsQueue', () => {
     expect(send).toHaveBeenCalledTimes(1);
     await settle(31_000);
     expect(send).toHaveBeenCalledTimes(2);
+    await q.stop();
+  });
+
+  it('rate limited (retry + pauseUntil): the batch stays queued and is resent once, same seq, after the pause', async () => {
+    const payloads: any[] = [];
+    const at: number[] = [];
+    let n = 0;
+    const send = vi.fn(async (gz: Uint8Array) => {
+      payloads.push(JSON.parse(gunzipSync(gz).toString()));
+      at.push(Date.now());
+      return n++ === 0 ? { pauseUntil: Date.now() + 10_000, retry: true } : {};
+    });
+    const q = new AnalyticsQueue(send, { compress, maxBatchAttempts: 1, wrap: (events, seq) => ({ seq, events }) });
+    q.start();
+    q.push(ev(1));
+    q.push(ev(2));
+    await settle(30_000);
+    expect(send).toHaveBeenCalledTimes(1);
+    q.push(ev(3)); // arrives during the pause: not merged into the held batch
+    await settle(9_999);
+    expect(send).toHaveBeenCalledTimes(1); // nothing before pauseUntil
+    await settle(1);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(at[1] - at[0]).toBe(10_000);
+    expect(payloads[1]).toEqual(payloads[0]); // same seq, same events
+    expect(payloads[0].events.map((e: any) => e.props.seq)).toEqual([1, 2]);
+    expect(q.dropped).toBe(0);
+    await settle(30_000);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(payloads[2].seq).toBe(payloads[0].seq + 1);
+    expect(q.dropped).toBe(0);
+    expect(q.size).toBe(0);
+    await q.stop();
+  });
+
+  it('repeated rate limits never count as failed attempts', async () => {
+    let n = 0;
+    const send = vi.fn(async () => (n++ < 6 ? { pauseUntil: Date.now() + 1_000, retry: true } : {}));
+    const q = new AnalyticsQueue(send, { compress, maxBatchAttempts: 2 });
+    q.start();
+    q.push(ev(1));
+    await settle(30_000);
+    for (let i = 0; i < 6; i++) await settle(1_000);
+    expect(send).toHaveBeenCalledTimes(7);
+    expect(q.dropped).toBe(0);
+    expect(q.size).toBe(0);
+    await q.stop();
+  });
+
+  it('a pause past the final flush deadline keeps stop() on time', async () => {
+    const send = vi.fn(async () => ({ pauseUntil: Date.now() + 60_000, retry: true }));
+    const q = new AnalyticsQueue(send, { compress });
+    q.start();
+    q.push(ev(1));
+    await settle(30_000);
+    const t0 = Date.now();
+    const done = q.stop();
+    await settle(1_800);
+    await done;
+    expect(Date.now() - t0).toBeLessThanOrEqual(1_800);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('splits a batch whose encoded size would pass the byte cap; every part fits and keeps its own seq', async () => {
+    // Worst-case legitimate custom events: 10 props of 200 multi-byte chars, full context.
+    const big = (i: number): AnalyticsEvent => ({
+      name: 'checkout',
+      custom: true,
+      props: {
+        runId: 'r', seq: i, ts: i, label: 'DETAIL', crawlerType: 'cheerio', sdkVersion: '0', platform: 'other',
+        context: { a: 'é'.repeat(64), b: 'é'.repeat(64), c: 'é'.repeat(64) },
+        ...Object.fromEntries(Array.from({ length: 10 }, (_, k) => [`p${k}`, '€'.repeat(200)])),
+      },
+    });
+    const payloads: Array<{ bytes: number; body: any }> = [];
+    const send = vi.fn(async (gz: Uint8Array) => {
+      const raw = gunzipSync(gz);
+      payloads.push({ bytes: raw.length, body: JSON.parse(raw.toString()) });
+      return {};
+    });
+    const q = new AnalyticsQueue(send, { compress, wrap: (events, seq) => ({ runId: 'r', scraper: 'shop', seq, events }) });
+    q.setBeforeFlush(() => [ev(9_999)]);
+    q.start();
+    for (let i = 0; i < 250; i++) q.push(big(i));
+    await settle();
+    await q.stop();
+    expect(payloads.length).toBeGreaterThan(1);
+    for (const p of payloads) {
+      expect(p.bytes).toBeLessThanOrEqual(MAX_BATCH_BYTES);
+      expect(p.body.events.length).toBeLessThanOrEqual(250);
+      expect(p.body).toMatchObject({ runId: 'r', scraper: 'shop' });
+    }
+    const seqs = payloads.map((p) => p.body.seq);
+    expect(new Set(seqs).size).toBe(seqs.length);
+    const delivered = payloads.flatMap((p) => p.body.events.map((e: any) => e.props.seq));
+    expect(delivered.filter((s) => s !== 9_999)).toEqual(Array.from({ length: 250 }, (_, i) => i)); // once each, in order
+    expect(delivered.filter((s) => s === 9_999).length).toBeGreaterThanOrEqual(1);
+    expect(q.dropped).toBe(0);
+  });
+
+  it('a retried part resends the same bytes and seq (the split is fixed when the batch is formed)', async () => {
+    const big = (i: number): AnalyticsEvent => ({
+      name: 'checkout', custom: true,
+      props: { runId: 'r', seq: i, ts: i, label: 'L', crawlerType: 'c', sdkVersion: '0', platform: 'other', s: 'x'.repeat(2_000) },
+    });
+    const bodies: string[] = [];
+    let n = 0;
+    const q = new AnalyticsQueue(async (gz) => { bodies.push(gunzipSync(gz).toString()); return n++ === 0 ? null : {}; }, {
+      compress, wrap: (events, seq) => ({ seq, events }),
+    });
+    q.start();
+    for (let i = 0; i < 250; i++) q.push(big(i));
+    await settle();
+    await settle(5_000);
+    expect(bodies[1]).toBe(bodies[0]);
     await q.stop();
   });
 

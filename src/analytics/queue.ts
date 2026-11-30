@@ -1,4 +1,3 @@
-// Consumed by the analytics collector (later Phase 1 tasks); exported ahead of its first importer.
 import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
 import type { AnalyticsEvent } from './events';
@@ -20,7 +19,20 @@ export interface QueueOptions {
   maxBatchAgeMs?: number;
   /** First batch seq (default 0). See startSeqFromEnv. */
   startSeq?: number;
+  /** Max UTF-8 bytes of one serialized payload (default MAX_BATCH_BYTES); a larger batch is split. */
+  maxBatchBytes?: number;
 }
+
+/**
+ * Serialized (pre-gzip) payload bound. The API refuses a body over 256 KiB decoded, and a refused
+ * batch is lost, so a batch that would pass this is cut short and the rest goes in the next one.
+ */
+export const MAX_BATCH_BYTES = 200 * 1024;
+
+// Stands in for the events array while the envelope is serialized, so each event is serialized once.
+const EVENTS_MARK = '\u0000fetchbrain-events\u0000';
+const EVENTS_MARK_JSON = JSON.stringify(EVENTS_MARK);
+const eventsPlaceholder = { toJSON: () => EVENTS_MARK } as unknown as AnalyticsEvent[];
 
 const MAX_SEQ = 1e12; // the server rejects seq >= 1e12
 
@@ -42,8 +54,13 @@ export function startSeqFromEnv(env: NodeJS.ProcessEnv = process.env, now = Date
   }
 }
 
-/** `drop: true` = the server permanently refused this batch (terminal 4xx): discard it. null = retry later. */
-type SendResult = { sampleRate?: number; pauseUntil?: number; drop?: boolean } | null;
+/**
+ * `drop: true` = the server permanently refused this batch (terminal 4xx): discard it.
+ * `retry: true` = rate limited: keep the batch (same seq) and resend it once `pauseUntil` passes;
+ * not a failure, so it never counts toward the attempt limit or the backoff.
+ * null = failed: retry later with backoff.
+ */
+type SendResult = { sampleRate?: number; pauseUntil?: number; drop?: boolean; retry?: boolean } | null;
 type Send = (gz: Uint8Array, signal: AbortSignal) => Promise<SendResult>;
 
 const MAX_PAUSE_MS = 24 * 60 * 60 * 1000;
@@ -63,6 +80,8 @@ interface Job {
   n: number;
   attempts: number;
   firstAt: number;
+  /** The batch's serialized payload, until it is compressed. */
+  json?: string;
   /** The batch's compressed payload, built once: a retry resends these bytes (same seq). */
   gz?: Uint8Array;
 }
@@ -79,7 +98,10 @@ export class AnalyticsQueue {
   private readonly compress: (json: string) => Promise<Uint8Array>;
   private readonly maxBatchAttempts: number;
   private readonly maxBatchAgeMs: number;
+  private readonly maxBatchBytes: number;
   private nextSeq: number;
+  /** The last batch was cut by size: keep sending instead of waiting for a full batch. */
+  private cut = false;
   // A batch whose send failed: retried as-is with the same seq so the server overwrites one chunk.
   private pending: Job | undefined;
 
@@ -116,6 +138,7 @@ export class AnalyticsQueue {
     this.finalFlushTimeoutMs = opts.finalFlushTimeoutMs ?? 1_800;
     this.maxBatchAttempts = opts.maxBatchAttempts ?? 5;
     this.maxBatchAgeMs = opts.maxBatchAgeMs ?? 600_000;
+    this.maxBatchBytes = opts.maxBatchBytes ?? MAX_BATCH_BYTES;
     this.compress = opts.compress ?? ((j) => gzipAsync(j));
     this.wrap = opts.wrap ?? ((events) => events);
     this.ring = new Array<AnalyticsEvent | undefined>(this.capacity);
@@ -214,7 +237,8 @@ export class AnalyticsQueue {
         ok = await this.sendOne(gen);
         if (!ok || gen !== this.generation) return false;
         const left = this.size;
-        if ((left === 0 && this.carry.length === 0) || (!final && left < this.maxBatch && this.carry.length === 0)) return true;
+        if (left === 0 && this.carry.length === 0) return true;
+        if (!final && left < this.maxBatch && this.carry.length === 0 && !this.cut) return true;
       }
     })();
     this.inflight = run;
@@ -232,7 +256,7 @@ export class AnalyticsQueue {
   private scheduleRetry(): void {
     if (this.retryTimer) clearTimeout(this.retryTimer);
     if (!this.timer) return; // stopped: no background work
-    const wait = Math.max(0, this.notBefore - Date.now());
+    const wait = Math.max(0, this.notBefore - Date.now(), this.pausedUntil - Date.now());
     this.retryTimer = setTimeout(() => this.kick(), wait);
     this.retryTimer.unref();
   }
@@ -262,7 +286,24 @@ export class AnalyticsQueue {
       const batch: AnalyticsEvent[] = [];
       for (let i = 0; i < n; i++) batch.push(this.ring[(b0 + i) % this.capacity] as AnalyticsEvent);
       for (const e of extras) batch.push(e);
-      job = { seq: this.nextSeq++, batch, b0, n, attempts: 0, firstAt: Date.now() };
+      const seq = this.nextSeq++;
+      let built: { json: string; k: number };
+      try {
+        built = this.serialize(batch, seq);
+      } catch {
+        // An unserializable batch would fail forever: discard it.
+        this.consume(b0, n);
+        return true;
+      }
+      this.cut = built.k < batch.length;
+      if (built.k < n) {
+        // Cut inside the ring part: later ring events stay queued, every extra waits in carry.
+        this.carry = extras.concat(this.carry);
+        job = { seq, batch: batch.slice(0, built.k), b0, n: built.k, attempts: 0, firstAt: Date.now(), json: built.json };
+      } else {
+        if (built.k < batch.length) this.carry = extras.slice(built.k - n).concat(this.carry);
+        job = { seq, batch: batch.slice(0, built.k), b0, n, attempts: 0, firstAt: Date.now(), json: built.json };
+      }
     }
     this.current = job;
     const ac = new AbortController();
@@ -270,8 +311,12 @@ export class AnalyticsQueue {
 
     let gz: Uint8Array;
     try {
-      // Serialize once per batch: a retry must not re-run JSON.stringify on the event loop.
-      gz = job.gz ??= await this.compress(JSON.stringify(this.wrap(job.batch, job.seq)));
+      // Serialized once when the batch was formed; a retry resends the compressed bytes.
+      if (!job.gz) {
+        job.gz = await this.compress(job.json ?? JSON.stringify(this.wrap(job.batch, job.seq)));
+        job.json = undefined;
+      }
+      gz = job.gz;
     } catch {
       if (gen !== this.generation) return false;
       // An unserializable batch would fail forever: discard it.
@@ -309,6 +354,12 @@ export class AnalyticsQueue {
       return false; // flush() schedules the next attempt at notBefore
     }
 
+    if (result.retry) {
+      if (typeof result.pauseUntil === 'number') this.pause(result.pauseUntil);
+      this.pending = job; // resent as-is (same seq and bytes) after the pause
+      return false; // flush() schedules the resend at pausedUntil
+    }
+
     this.failures = 0;
     this.notBefore = 0;
     if (typeof result.pauseUntil === 'number') this.pause(result.pauseUntil);
@@ -322,6 +373,28 @@ export class AnalyticsQueue {
     this.pending = undefined;
     this.consume(job.b0, job.n);
     return true;
+  }
+
+  /**
+   * The payload for the longest prefix of `batch` that fits maxBatchBytes (at least one event, so a
+   * lone oversized event can't stall the queue; the API refuses it and it is dropped). Each event is
+   * serialized once. Throws only if an event can't be serialized.
+   */
+  private serialize(batch: AnalyticsEvent[], seq: number): { json: string; k: number } {
+    const envelope = JSON.stringify(this.wrap(eventsPlaceholder, seq));
+    const at = envelope.indexOf(EVENTS_MARK_JSON);
+    if (at < 0) return { json: JSON.stringify(this.wrap(batch, seq)), k: batch.length }; // wrap reshaped events
+    let bytes = Buffer.byteLength(envelope) - Buffer.byteLength(EVENTS_MARK_JSON) + 2; // + "[]"
+    const parts: string[] = [];
+    for (const e of batch) {
+      const part = JSON.stringify(e);
+      const b = Buffer.byteLength(part) + (parts.length > 0 ? 1 : 0); // + ","
+      if (parts.length > 0 && bytes + b > this.maxBatchBytes) break;
+      parts.push(part);
+      bytes += b;
+    }
+    const json = envelope.slice(0, at) + '[' + parts.join(',') + ']' + envelope.slice(at + EVENTS_MARK_JSON.length);
+    return { json, k: parts.length };
   }
 
   private consume(b0: number, n: number): void {

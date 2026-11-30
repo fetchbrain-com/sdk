@@ -125,6 +125,8 @@ class ApiError extends Error {
 
 /** 4xx replies that mean this exact batch can never be accepted; any other 4xx is retried. */
 const TERMINAL_ANALYTICS_STATUSES = new Set([400, 413, 415, 422]);
+/** Pause after an analytics 429 without a usable Retry-After (the API rate window is 10 s). */
+const ANALYTICS_RATE_LIMIT_PAUSE_SEC = 10;
 
 /** A 2xx whose body is not what our API sends (e.g. a proxy's HTML page). */
 class BadReplyError extends Error {
@@ -775,7 +777,7 @@ export class FetchBrainClient {
     body: Uint8Array,
     _runId: string, // identity travels in the gzipped body, not a header
     signal?: AbortSignal,
-  ): Promise<{ sampleRate?: number; pauseUntil?: number; drop?: boolean } | null> {
+  ): Promise<{ sampleRate?: number; pauseUntil?: number; drop?: boolean; retry?: boolean } | null> {
     if (this.isKeyRejected() || this.analyticsCircuitBreaker.isOpen()) return null;
     try {
       const response = await this.makeRequest<{ sampleRate?: unknown; pauseUntil?: unknown } | null>(
@@ -808,7 +810,9 @@ export class FetchBrainClient {
         this.analyticsCircuitBreaker.recordFailure();
       } else if (error instanceof ApiError) {
         if (error.status === 429) {
-          if (error.retryAfterSec) return { pauseUntil: Date.now() + error.retryAfterSec * 1000 };
+          // Rate limited: the queue keeps the batch and resends it after the pause.
+          const waitSec = error.retryAfterSec && error.retryAfterSec > 0 ? error.retryAfterSec : ANALYTICS_RATE_LIMIT_PAUSE_SEC;
+          return { pauseUntil: Date.now() + waitSec * 1000, retry: true };
         } else if (TERMINAL_ANALYTICS_STATUSES.has(error.status)) {
           this.logger.debug("Analytics batch refused:", error);
           return { drop: true };

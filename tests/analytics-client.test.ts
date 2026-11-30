@@ -41,14 +41,18 @@ describe("analytics client methods", () => {
     }
   });
 
-  it("terminal 4xx drops, 429 with Retry-After pauses, 429 without and 5xx return null", async () => {
+  it("terminal 4xx drops, 429 pauses and keeps the batch for a retry, 5xx returns null", async () => {
     const c = mk();
     vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 413 })));
     expect(await c.postAnalyticsEvents(body, "r")).toEqual({ drop: true });
     vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 429, headers: { "Retry-After": "30" } })));
-    expect((await c.postAnalyticsEvents(body, "r"))?.pauseUntil).toBeGreaterThan(Date.now());
+    const hinted = await c.postAnalyticsEvents(body, "r");
+    expect(hinted?.retry).toBe(true);
+    expect(hinted?.pauseUntil).toBeGreaterThan(Date.now() + 29_000);
     vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 429 })));
-    expect(await c.postAnalyticsEvents(body, "r")).toBeNull();
+    const bare = await c.postAnalyticsEvents(body, "r");
+    expect(bare?.retry).toBe(true); // no Retry-After: a default pause, still a retry
+    expect(bare?.pauseUntil).toBeGreaterThan(Date.now());
     vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 500 })));
     expect(await c.postAnalyticsEvents(body, "r")).toBeNull();
   });
