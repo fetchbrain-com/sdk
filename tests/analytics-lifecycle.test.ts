@@ -24,6 +24,8 @@ vi.mock("../src/analytics/collector", async (importOriginal) => {
 });
 
 import { FetchBrain } from "../src/enhance";
+import { FetchBrainClient } from "../src/client";
+import { Collector } from "../src/analytics/collector";
 
 interface Batch {
   runId: string;
@@ -85,9 +87,11 @@ beforeAll(async () => {
       res.end("no");
       return;
     }
-    if (path.startsWith("/missing") || path.startsWith("/unavailable")) {
-      res.statusCode = path.startsWith("/missing") ? 404 : 503;
-      res.end("no");
+    if (path.startsWith("/missing") || path.startsWith("/unavailable") || path.startsWith("/broken")) {
+      res.statusCode = path.startsWith("/missing") ? 404 : path.startsWith("/broken") ? 500 : 503;
+      // HTML so the handler runs (and can throw its own message) where Crawlee allows it.
+      res.setHeader("content-type", "text/html; charset=utf-8");
+      res.end("<html><body>no</body></html>");
       return;
     }
     res.setHeader("content-type", "text/html; charset=utf-8");
@@ -226,7 +230,7 @@ describe("analytics request lifecycle", () => {
     expect([...second][0]).not.toBe([...first][0]);
   });
 
-  const finalFailure = async (path: string, throwMessage?: string) => {
+  const finalFailure = async (path: string, throwMessage?: string, opts: Record<string, unknown> = {}) => {
     const api = createFakeApi();
     vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);
     const crawler = new CheerioCrawler(
@@ -235,6 +239,7 @@ describe("analytics request lifecycle", () => {
         requestHandler: async () => {
           if (throwMessage) throw new Error(throwMessage);
         },
+        ...opts,
       },
       storage(),
     );
@@ -262,6 +267,72 @@ describe("analytics request lifecycle", () => {
     const { props, stats } = await finalFailure("/unavailable/1");
     expect(props).toMatchObject({ outcome: "blocked", blockType: "503", statusCode: 503, blockedAttempts: 2 });
     expect(stats).toMatchObject({ blocked: 1, blockedAttempts: 2 });
+  });
+
+  it("blocked axes are independent: a blocking message counts whatever the status", { timeout: 30_000 }, async () => {
+    const captcha = await finalFailure("/missing/1", "captcha required");
+    expect(captcha.props).toMatchObject({ outcome: "blocked", blockType: "captcha", statusCode: 404, blockedAttempts: 2 });
+    h.collectors.length = 0;
+    const rate = await finalFailure("/broken/1", "rate limit exceeded", { ignoreHttpErrorStatusCodes: [500] });
+    expect(rate.props).toMatchObject({ outcome: "blocked", blockType: "429", statusCode: 500, blockedAttempts: 2 });
+    h.collectors.length = 0;
+    const notFound = await finalFailure("/missing/2", "not found");
+    expect(notFound.props).toMatchObject({ outcome: "failed", statusCode: 404, blockedAttempts: 0 });
+    expect(notFound.props).not.toHaveProperty("blockType");
+  });
+
+  it("a timeout after the handler succeeded never emits a second event on retry", { timeout: 30_000 }, async () => {
+    const api = createFakeApi();
+    vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);
+    // The post-success learn-room wait hangs past requestHandlerTimeoutSecs on every attempt.
+    vi.spyOn(FetchBrainClient.prototype, "waitForLearnRoom").mockImplementation(() => new Promise(() => {}));
+    const crawler = new CheerioCrawler(
+      {
+        maxRequestRetries: 1,
+        requestHandlerTimeoutSecs: 1,
+        requestHandler: async ({ pushData }) => void (await pushData({ ok: true })),
+      },
+      storage(),
+    );
+    FetchBrain.enhance(crawler, { apiKey: "fb_test_key", recall: false, ...ANALYTICS });
+    await crawler.run([{ url: `${serverUrl}/item/1`, label: "DETAIL" }]);
+    const reqs = api.requests();
+    expect(reqs).toHaveLength(1);
+    expect(reqs[0].props.outcome).toBe("failed");
+    expect(h.collectors[0].labelStats().DETAIL.requests).toBe(1);
+  });
+
+  it("string bodies count bytes, not characters", { timeout: 30_000 }, async () => {
+    const api = createFakeApi();
+    vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);
+    const crawler = new CheerioCrawler(
+      {
+        requestHandler: async (ctx: any) => {
+          ctx.body = "é".repeat(10); // 10 characters, 20 bytes
+        },
+      },
+      storage(),
+    );
+    FetchBrain.enhance(crawler, { apiKey: "fb_test_key", recall: false, ...ANALYTICS });
+    await crawler.run([{ url: `${serverUrl}/item/1`, label: "DETAIL" }]);
+    expect(api.requests()[0].props.bytes).toBe(20);
+  });
+
+  it("percentiles report the bucket's geometric midpoint; bucket 0 reports 1 ms", () => {
+    const pushed: unknown[] = [];
+    const c = new Collector({ push: (e: unknown) => pushed.push(e) } as any, {
+      runId: "r",
+      crawlerType: "T",
+      sdkVersion: "x",
+      platform: "other",
+    });
+    for (let i = 0; i < 10; i++) c.request({ label: "A", outcome: "scraped", retries: 0, url: "http://h/a", navMs: 100, handlerMs: 0 });
+    const st = c.labelStats().A;
+    // 100 ms falls in (92.5, 134.9]; midpoint ≈ 111.7 (the bucket top would be 135).
+    expect(st.navP50).toBe(112);
+    expect(st.navP95).toBe(112);
+    expect(st.handlerP95).toBe(1);
+    expect(pushed).toHaveLength(10);
   });
 
   it("a captcha handler error is blocked with blockType captcha", { timeout: 30_000 }, async () => {

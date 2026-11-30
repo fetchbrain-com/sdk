@@ -62,7 +62,8 @@ function statusFrom(response: unknown): number | undefined {
 /** Response size: the body the HTTP crawlers parsed, else undefined. */
 function bodyBytes(context: Record<string, unknown>): number | undefined {
   const body = context.body;
-  if (Buffer.isBuffer(body) || typeof body === "string") return body.length;
+  if (Buffer.isBuffer(body)) return body.length;
+  if (typeof body === "string") return Buffer.byteLength(body);
   return undefined;
 }
 
@@ -537,6 +538,10 @@ export class FetchBrain {
     let collector: Collector | undefined;
     const attempts = new WeakMap<object, Attempt>();
     const blockedByRequest = new Map<string, number>();
+    // Requests whose event was already emitted by an attempt Crawlee then failed
+    // (e.g. a timeout after the handler succeeded). Only that rare path adds an
+    // entry; any later emission for the request is suppressed. Cleared per run.
+    const emittedThenFailed = new Set<string>();
     const attemptOf = (ctx: object): Attempt => {
       let a = attempts.get(ctx);
       if (!a) {
@@ -558,6 +563,7 @@ export class FetchBrain {
       a.emitted = true;
       const request = ctx.request;
       const key = requestKey(request);
+      if (emittedThenFailed.size > 0 && emittedThenFailed.has(key)) return; // one event per request per run
       const blockedAttempts = blockedByRequest.get(key) ?? 0;
       if (blockedAttempts) blockedByRequest.delete(key);
       c.request({
@@ -598,6 +604,9 @@ export class FetchBrain {
     const noteFailure = (c: Collector, ctx: Record<string, unknown>, err: unknown): { a: Attempt; blockType?: string } => {
       const a = attemptOf(ctx);
       a.failed = true;
+      if (a.emitted && emittedThenFailed.size < MAX_BLOCKED_TRACKED) {
+        emittedThenFailed.add(requestKey(ctx.request as AnalyticsRequest));
+      }
       a.statusCode ??= statusFrom(ctx.response);
       const message = err instanceof Error ? err.message : typeof err === "string" ? err : undefined;
       const blockType = c.blockType(a.statusCode, message);
@@ -867,7 +876,6 @@ export class FetchBrain {
         } catch (countErr) {
           logger.debug(`Run stats skipped: ${countErr}`);
         }
-        if (analyticsOn) recordSuccess(context, "scraped", handlerMs, recallMs);
 
         // A page we would have learned from that pushed nothing counts as empty.
         if (
@@ -899,6 +907,9 @@ export class FetchBrain {
           pendingLearns.add(pending);
           void pending.finally(() => pendingLearns.delete(pending));
         }
+        // Last step of a successful attempt: nothing after this can still fail it
+        // (the learn-room wait above counts against the handler timeout).
+        if (analyticsOn) recordSuccess(context, "scraped", handlerMs, recallMs);
       } catch (err) {
         // The handler failed after its stashed payload was consumed — put it back
         // so a Crawlee retry is served from the stash instead of a fallback recall
@@ -1033,6 +1044,7 @@ export class FetchBrain {
                 platform: process.env.APIFY_IS_AT_HOME || process.env.APIFY_ACTOR_ID ? "apify" : "other",
               });
               blockedByRequest.clear();
+              emittedThenFailed.clear();
               analyticsQueue.start();
             }
           } catch (analyticsErr) {

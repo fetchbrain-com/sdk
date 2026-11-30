@@ -64,12 +64,15 @@ function percentile(h: Uint32Array, total: number, p: number): number | undefine
   let seen = 0;
   for (let k = 0; k < BUCKETS; k++) {
     seen += h[k];
-    if (seen >= rank) return Math.round(Math.exp(k * LOG_R));
+    // Geometric midpoint of the bucket (R^(k-1), R^k]; bucket 0 (≤1 ms) reports 1 ms.
+    if (seen >= rank) return k === 0 ? 1 : Math.round(Math.exp((k - 0.5) * LOG_R));
   }
   return MAX_MS;
 }
 
-const BLOCKED_TYPES = new Set(['403', '429', '503', 'captcha', 'blocked']);
+const BLOCKED_STATUS = new Set([403, 429, 503]);
+// detectBlockType's message markers that mean blocked ("rate limit" maps to "429"); "timeout" does not.
+const BLOCKED_MESSAGE_TYPES = new Set(['captcha', 'blocked', '429']);
 
 const MAX_LABELS = 50;
 const OTHER_LABEL = '_other';
@@ -156,8 +159,10 @@ export class Collector {
    * and plain handler errors are failures, not blocks.
    */
   blockType(statusCode: number | undefined, message: string | undefined): string | undefined {
-    const t = detectBlockType(statusCode, message);
-    return t !== undefined && BLOCKED_TYPES.has(t) ? t : undefined;
+    // Two independent axes: a blocking status, else a blocking message (whatever the status).
+    if (statusCode !== undefined && BLOCKED_STATUS.has(statusCode)) return String(statusCode);
+    const byMsg = message ? detectBlockType(undefined, message) : undefined;
+    return byMsg !== undefined && BLOCKED_MESSAGE_TYPES.has(byMsg) ? byMsg : undefined;
   }
 
   request(p: RequestRecord): void {
