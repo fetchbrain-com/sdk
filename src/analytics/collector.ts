@@ -187,6 +187,10 @@ const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFin
  * per request at its final outcome. Hot path is O(1): one event object, counter
  * increments and a histogram bucket; no sorting, no per-request growth.
  */
+const RESERVED_PROPS = new Set([
+  'client', 'scraper', 'runId', 'seq', 'ts', 'label', 'crawlerType', 'sdkVersion', 'platform', 'weight', 'context',
+]);
+
 export class Collector {
   private seq = 0;
   private readonly labels = new Map<string, LabelState>();
@@ -502,12 +506,14 @@ export class Collector {
       }
       return;
     }
-    if (!clean.name.startsWith('antibot.')) this.aggregates.custom(clean.name, label, clean.props);
+    const custom: Record<string, string | number | boolean> = {};
+    for (const k of Object.keys(clean.props)) if (!RESERVED_PROPS.has(k)) custom[k] = clean.props[k];
+    if (!clean.name.startsWith('antibot.')) this.aggregates.custom(clean.name, label, custom);
     this.queue.push({
       name: clean.name,
       custom: true,
-      // weight/context are reserved: a custom prop with those names never overrides them.
-      props: { ...clean.props, weight: undefined, context, ...this.props(label) } as BaseProps &
+      // Base keys are reserved: a custom prop with those names is dropped, never overrides them.
+      props: { ...custom, weight: undefined, context, ...this.props(label) } as BaseProps &
         Record<string, string | number | boolean>,
     });
   }

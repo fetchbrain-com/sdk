@@ -76,6 +76,8 @@ export class AnalyticsQueue {
   private abort: AbortController | undefined;
   private current: Job | undefined;
   private beforeFlush: (() => AnalyticsEvent[]) | undefined;
+  /** Extras that did not fit the previous batch (pathological label counts). */
+  private carry: AnalyticsEvent[] = [];
 
   constructor(
     private readonly send: Send,
@@ -187,7 +189,7 @@ export class AnalyticsQueue {
         ok = await this.sendOne(gen);
         if (!ok || gen !== this.generation) return false;
         const left = this.size;
-        if (left === 0 || (!final && left < this.maxBatch)) return true;
+        if ((left === 0 && this.carry.length === 0) || (!final && left < this.maxBatch && this.carry.length === 0)) return true;
       }
     })();
     this.inflight = run;
@@ -220,7 +222,16 @@ export class AnalyticsQueue {
       } catch {
         extras = [];
       }
-      const n = Math.min(this.size, this.maxBatch);
+      // Queued events + extras never exceed maxBatch (the server rejects larger batches).
+      if (this.carry.length > 0) {
+        extras = this.carry.concat(extras);
+        this.carry = [];
+      }
+      if (extras.length > this.maxBatch) {
+        this.carry = extras.slice(this.maxBatch);
+        extras = extras.slice(0, this.maxBatch);
+      }
+      const n = Math.min(this.size, this.maxBatch - extras.length);
       if (n === 0 && extras.length === 0) return true;
       const b0 = this.startIdx;
       const batch: AnalyticsEvent[] = [];

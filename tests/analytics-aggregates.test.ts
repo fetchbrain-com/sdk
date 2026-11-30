@@ -70,6 +70,16 @@ describe("Collector aggregates", () => {
     expect(Object.values(patterns).reduce((s, p) => s + p.requests, 0)).toBe(100);
   });
 
+  it("capture: base keys in custom props never win", () => {
+    const { c, pushed } = collector() as any;
+    c.capture("x", { client: "a".repeat(16), label: "Z", runId: "evil", ok: 1 }, "DETAIL");
+    const e = pushed.find((p: AnalyticsEvent) => p.name === "x");
+    expect(e.props.client).toBeUndefined();
+    expect(e.props.label).toBe("DETAIL");
+    expect(e.props.runId).toBe("r");
+    expect(e.props.ok).toBe(1);
+  });
+
   it("capture aggregates count, labels, string tops and numeric stats", () => {
     const { c } = collector();
     c.capture("price_changed", { category: "shoes", delta: -3 }, "DETAIL");

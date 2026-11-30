@@ -62,6 +62,30 @@ describe('AnalyticsQueue', () => {
     await q.stop();
   });
 
+  it('caps a batch at maxBatch including before-flush extras; nothing is lost', async () => {
+    const batches: AnalyticsEvent[][] = [];
+    const q = new AnalyticsQueue(async (gz) => { batches.push(decode(gz)); return {}; }, { compress });
+    let given = false;
+    q.setBeforeFlush(() => (given ? [] : ((given = true), [ev(1001), ev(1002), ev(1003)])));
+    for (let i = 0; i < 250; i++) q.push(ev(i));
+    q.start();
+    await q.stop();
+    expect(batches.map((b) => b.length)).toEqual([250, 3]);
+    expect(batches[0].slice(-3).map((e) => e.props.seq)).toEqual([1001, 1002, 1003]);
+    expect(batches.flat().length).toBe(253);
+    expect(batches.every((b) => b.length <= 250)).toBe(true);
+  });
+
+  it('carries extras that alone exceed maxBatch to the next batch', async () => {
+    const batches: AnalyticsEvent[][] = [];
+    const q = new AnalyticsQueue(async (gz) => { batches.push(decode(gz)); return {}; }, { compress, maxBatch: 2 });
+    let given = false;
+    q.setBeforeFlush(() => (given ? [] : ((given = true), [ev(1), ev(2), ev(3)])));
+    q.start();
+    await q.stop();
+    expect(batches.map((b) => b.map((e) => e.props.seq))).toEqual([[1, 2], [3]]);
+  });
+
   it('bounded ring: 10,001 pushes with a never-resolving send drops exactly 1', () => {
     const q = new AnalyticsQueue(() => new Promise(() => {}), { compress });
     for (let i = 0; i < 10_001; i++) q.push(ev(i));

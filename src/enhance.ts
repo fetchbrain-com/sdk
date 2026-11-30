@@ -59,7 +59,7 @@ const MAX_TALLY_LABELS = 50;
 const DEFAULT_CHILD_LABEL = "_nolabel";
 
 /** Max wait for the per-run analytics config; past it the run starts with defaults. */
-const ANALYTICS_CONFIG_TIMEOUT_MS = 2_000;
+const ANALYTICS_CONFIG_TIMEOUT_MS = 500;
 
 /** Custom analytics event function (`context.brain.capture`, `crawler.fetchBrain.capture`, `capture`). */
 export type CaptureFn = (name: string, props?: Record<string, unknown>) => void;
@@ -1500,132 +1500,136 @@ export class FetchBrain {
             });
             collector = undefined;
           }
-          safeOnQuotaReached(client, undefined);
-          // Flush pending learn requests before shutdown
-          logger.debug("Flushing pending learn requests on crawl complete");
-          await client.flushLearnBatch();
-          // Let each learn's result land in runStats before the summary prints.
-          await Promise.allSettled([...pendingLearns]);
-
-          // Print run summary
-          const duration = ((Date.now() - runStats.startTime) / 1000).toFixed(
-            1,
-          );
-          // This run()'s counts (the counters themselves span every run() call).
-          const run = {
-            totalRequests: runStats.totalRequests - runBase.totalRequests,
-            bypassed: runStats.bypassed - runBase.bypassed,
-            dropped: runStats.dropped - runBase.dropped,
-            scraped: runStats.scraped - runBase.scraped,
-            learned: runStats.learned - runBase.learned,
-            recalled: runStats.recalled - runBase.recalled,
-            aiSkipped: runStats.aiSkipped - runBase.aiSkipped,
-            requestsSkipped: runStats.requestsSkipped - runBase.requestsSkipped,
-            lateRecalls: runStats.lateRecalls - runBase.lateRecalls,
-          };
-          // Bypassed requests opted out of FetchBrain, so they don't dilute the savings rate
-          const managedRequests = run.totalRequests - run.bypassed;
-          const savingsPercent =
-            managedRequests > 0
-              ? ((run.aiSkipped / managedRequests) * 100).toFixed(1)
-              : "0";
-
-          let changes: { changed: number; drift: DriftItem[]; known: number } = { changed: 0, drift: [], known: 0 };
+          // The analytics flush is always awaited, even if a step below throws.
           try {
-            const now = safeChangeStats(client);
-            const key = (d: DriftItem) => `${d.label}\u0000${d.field}\u0000${d.kind}`;
-            const seen = new Set(changeBase.drift.map(key));
-            changes = {
-              changed: Math.max(0, now.changed - changeBase.changed) || 0,
-              drift: now.drift.filter((d) => !seen.has(key(d))),
-              known: Math.max(0, (now.known ?? 0) - (changeBase.known ?? 0)) || 0,
+            safeOnQuotaReached(client, undefined);
+            // Flush pending learn requests before shutdown
+            logger.debug("Flushing pending learn requests on crawl complete");
+            await client.flushLearnBatch();
+            // Let each learn's result land in runStats before the summary prints.
+            await Promise.allSettled([...pendingLearns]);
+
+            // Print run summary
+            const duration = ((Date.now() - runStats.startTime) / 1000).toFixed(
+              1,
+            );
+            // This run()'s counts (the counters themselves span every run() call).
+            const run = {
+              totalRequests: runStats.totalRequests - runBase.totalRequests,
+              bypassed: runStats.bypassed - runBase.bypassed,
+              dropped: runStats.dropped - runBase.dropped,
+              scraped: runStats.scraped - runBase.scraped,
+              learned: runStats.learned - runBase.learned,
+              recalled: runStats.recalled - runBase.recalled,
+              aiSkipped: runStats.aiSkipped - runBase.aiSkipped,
+              requestsSkipped: runStats.requestsSkipped - runBase.requestsSkipped,
+              lateRecalls: runStats.lateRecalls - runBase.lateRecalls,
             };
-          } catch (diffErr) {
-            logger.debug(`Change summary skipped: ${diffErr}`);
-          }
-          const showChanged = observe || config.changeDetection?.enabled === true || changes.changed > 0;
+            // Bypassed requests opted out of FetchBrain, so they don't dilute the savings rate
+            const managedRequests = run.totalRequests - run.bypassed;
+            const savingsPercent =
+              managedRequests > 0
+                ? ((run.aiSkipped / managedRequests) * 100).toFixed(1)
+                : "0";
 
-          if (observe) {
-            logger.info(
-              `👀 Observe run finished: learned: ${run.learned}, scraped: ${run.scraped}, changed: ${changes.changed}` +
-                (skipLabels ? `, bypassed: ${run.bypassed}` : "") +
-                `, duration: ${duration}s`,
-            );
-            if (changes.known > 0) {
+            let changes: { changed: number; drift: DriftItem[]; known: number } = { changed: 0, drift: [], known: 0 };
+            try {
+              const now = safeChangeStats(client);
+              const key = (d: DriftItem) => `${d.label}\u0000${d.field}\u0000${d.kind}`;
+              const seen = new Set(changeBase.drift.map(key));
+              changes = {
+                changed: Math.max(0, now.changed - changeBase.changed) || 0,
+                drift: now.drift.filter((d) => !seen.has(key(d))),
+                known: Math.max(0, (now.known ?? 0) - (changeBase.known ?? 0)) || 0,
+              };
+            } catch (diffErr) {
+              logger.debug(`Change summary skipped: ${diffErr}`);
+            }
+            const showChanged = observe || config.changeDetection?.enabled === true || changes.changed > 0;
+
+            if (observe) {
               logger.info(
-                `${changes.known} ${changes.known === 1 ? "page was" : "pages were"} already known — recall (the default) would have skipped ${changes.known === 1 ? "that fetch" : "those fetches"}.`,
+                `👀 Observe run finished: learned: ${run.learned}, scraped: ${run.scraped}, changed: ${changes.changed}` +
+                  (skipLabels ? `, bypassed: ${run.bypassed}` : "") +
+                  `, duration: ${duration}s`,
               );
-            }
-          } else logger.info(
-            `🧠 Finished! recalled: ${run.recalled}/${managedRequests} ` +
-              (safeQuotaState(client) === "recall_cap" ? "(monthly recall limit reached)" : `(${savingsPercent}%)`) +
-              ", " +
-              `requests skipped: ${run.requestsSkipped}, ` +
-              `learned: ${run.learned}, scraped: ${run.scraped}` +
-              (skipLabels ? `, bypassed: ${run.bypassed}` : "") +
-              (run.dropped ? `, dropped: ${run.dropped}` : "") +
-              (showChanged ? `, changed: ${changes.changed}` : "") +
-              `, duration: ${duration}s`,
-          );
-          // Pages recalled only after their fetch could have skipped it. The tip does
-          // not apply with retryOnBlocked (its blocked-check needs the fetch) or with
-          // preRecall off.
-          if (!observe && run.lateRecalls > 0 && !crawlerAny.retryOnBlocked && config.preRecall !== false) {
-            logger.info(
-              `${run.lateRecalls} ${run.lateRecalls === 1 ? "page was" : "pages were"} recalled after ${run.lateRecalls === 1 ? "it was" : "they were"} fetched; enqueue them with context.crawler.addRequests([...]) to skip the fetch (non-GET requests also need an explicit uniqueKey).`,
-            );
-          }
-
-          for (const item of changes.drift) {
-            try {
-              logger.warn(describeDrift(item));
-            } catch (warnErr) {
-              logger.debug(`Drift warning skipped: ${warnErr}`);
-            }
-          }
-
-          // Run report (counts + labels only). Bounded wait; never affects the crawl.
-          if (config.reportRuns !== false) {
-            try {
-              const labels = Object.fromEntries(labelStats);
-              const flags = await client.reportRun({
-                runId,
-                build: config.refreshOnRebuild ? getPlatformBuildId() : undefined,
-                startedAt: runStartedAt,
-                endedAt: new Date().toISOString(),
-                scraped: run.scraped,
-                learned: run.learned,
-                recalled: run.recalled,
-                requestsSkipped: run.requestsSkipped,
-                // recall:false: pages memory already knew were fetched anyway —
-                // the same untapped savings late recalls report.
-                lateRecalls: observe ? changes.known : run.lateRecalls,
-                bypassed: run.bypassed,
-                labels,
-                ...(reportClient ? { client: reportClient } : {}),
-                ...(reportAnalytics ? { analytics: reportAnalytics } : {}),
-              });
-              for (const flag of Array.isArray(flags) ? flags : []) {
-                if (
-                  !flag ||
-                  (flag.kind !== "failed_pages" && flag.kind !== "empty_pages") ||
-                  typeof flag.rate !== "number" ||
-                  !Number.isFinite(flag.rate)
-                ) {
-                  continue;
-                }
-                const label = clipText(flag.label, 64);
-                logger.warn(
-                  flag.kind === "failed_pages"
-                    ? `⚠️ ${pct(flag.rate)} of ${label} pages failed`
-                    : `⚠️ ${pct(flag.rate)} of ${label} pages pushed no data`,
+              if (changes.known > 0) {
+                logger.info(
+                  `${changes.known} ${changes.known === 1 ? "page was" : "pages were"} already known — recall (the default) would have skipped ${changes.known === 1 ? "that fetch" : "those fetches"}.`,
                 );
               }
-            } catch (reportErr) {
-              logger.debug(`Run report skipped: ${reportErr}`);
+            } else logger.info(
+              `🧠 Finished! recalled: ${run.recalled}/${managedRequests} ` +
+                (safeQuotaState(client) === "recall_cap" ? "(monthly recall limit reached)" : `(${savingsPercent}%)`) +
+                ", " +
+                `requests skipped: ${run.requestsSkipped}, ` +
+                `learned: ${run.learned}, scraped: ${run.scraped}` +
+                (skipLabels ? `, bypassed: ${run.bypassed}` : "") +
+                (run.dropped ? `, dropped: ${run.dropped}` : "") +
+                (showChanged ? `, changed: ${changes.changed}` : "") +
+                `, duration: ${duration}s`,
+            );
+            // Pages recalled only after their fetch could have skipped it. The tip does
+            // not apply with retryOnBlocked (its blocked-check needs the fetch) or with
+            // preRecall off.
+            if (!observe && run.lateRecalls > 0 && !crawlerAny.retryOnBlocked && config.preRecall !== false) {
+              logger.info(
+                `${run.lateRecalls} ${run.lateRecalls === 1 ? "page was" : "pages were"} recalled after ${run.lateRecalls === 1 ? "it was" : "they were"} fetched; enqueue them with context.crawler.addRequests([...]) to skip the fetch (non-GET requests also need an explicit uniqueKey).`,
+              );
             }
+
+            for (const item of changes.drift) {
+              try {
+                logger.warn(describeDrift(item));
+              } catch (warnErr) {
+                logger.debug(`Drift warning skipped: ${warnErr}`);
+              }
+            }
+
+            // Run report (counts + labels only). Bounded wait; never affects the crawl.
+            if (config.reportRuns !== false) {
+              try {
+                const labels = Object.fromEntries(labelStats);
+                const flags = await client.reportRun({
+                  runId,
+                  build: config.refreshOnRebuild ? getPlatformBuildId() : undefined,
+                  startedAt: runStartedAt,
+                  endedAt: new Date().toISOString(),
+                  scraped: run.scraped,
+                  learned: run.learned,
+                  recalled: run.recalled,
+                  requestsSkipped: run.requestsSkipped,
+                  // recall:false: pages memory already knew were fetched anyway —
+                  // the same untapped savings late recalls report.
+                  lateRecalls: observe ? changes.known : run.lateRecalls,
+                  bypassed: run.bypassed,
+                  labels,
+                  ...(reportClient ? { client: reportClient } : {}),
+                  ...(reportAnalytics ? { analytics: reportAnalytics } : {}),
+                });
+                for (const flag of Array.isArray(flags) ? flags : []) {
+                  if (
+                    !flag ||
+                    (flag.kind !== "failed_pages" && flag.kind !== "empty_pages") ||
+                    typeof flag.rate !== "number" ||
+                    !Number.isFinite(flag.rate)
+                  ) {
+                    continue;
+                  }
+                  const label = clipText(flag.label, 64);
+                  logger.warn(
+                    flag.kind === "failed_pages"
+                      ? `⚠️ ${pct(flag.rate)} of ${label} pages failed`
+                      : `⚠️ ${pct(flag.rate)} of ${label} pages pushed no data`,
+                  );
+                }
+              } catch (reportErr) {
+                logger.debug(`Run report skipped: ${reportErr}`);
+              }
+            }
+          } finally {
+            await analyticsStop;
           }
-          await analyticsStop;
         }
       };
     }

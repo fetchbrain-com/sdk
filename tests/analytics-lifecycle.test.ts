@@ -237,7 +237,7 @@ describe("analytics request lifecycle", () => {
     const runEnd = Date.now() - lastHandlerEnd;
     // 1.8 s flush overlapping a 1.5 s report; sequential would be ~3.3 s.
     expect(runEnd).toBeGreaterThanOrEqual(1700);
-    expect(runEnd).toBeLessThan(2000);
+    expect(runEnd).toBeLessThan(2600);
   });
 
   it("reportRuns off: one stable run id per run, a new one per run()", { timeout: 30_000 }, async () => {

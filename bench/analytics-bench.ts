@@ -389,7 +389,7 @@ function summarize(rs: Result[]): Result {
   };
 }
 
-const BUDGET = { throughputDrop: 0.02, handlerP99Ms: 0.5, rssMb: 5, runEndMs: 2000 };
+const BUDGET = { throughputDrop: 0.02, handlerP99Ms: 0.5, rssMb: 5, runEndMs: 2000, startMs: 1000 };
 
 async function main(): Promise<void> {
   const nCheerio = env("BENCH_REQUESTS", 50_000);
@@ -498,6 +498,8 @@ async function main(): Promise<void> {
         failures.push(`${spec.name}: memory +${(s.heapDeltaMb - b.heapDeltaMb).toFixed(1)} MB (budget +5 MB)`);
       if (s.runEndMs - b.runEndMs > BUDGET.runEndMs)
         failures.push(`${spec.name}: run end +${(s.runEndMs - b.runEndMs).toFixed(0)} ms (budget +2000 ms)`);
+      if (s.startMs - b.startMs > BUDGET.startMs)
+        failures.push(`${spec.name}: start +${(s.startMs - b.startMs).toFixed(0)} ms (budget +1000 ms)`);
       if (spec.analytics && spec.mode === "healthy" && s.events === 0) failures.push(`${spec.name}: the API mock received no analytics events`);
     }
   }
