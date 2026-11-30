@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "async_hooks";
 import { randomUUID } from "crypto";
-import type { DriftItem, FetchBrainConfig, LearnedData, Logger, RawRequest, RecallResult } from "./types";
+import type { DriftItem, FetchBrainConfig, RunReport, LearnedData, Logger, RawRequest, RecallResult } from "./types";
 import {
   FetchBrainClient,
   setScrapeContext,
@@ -9,7 +9,7 @@ import {
 } from "./client";
 import { createLogger } from "./logger";
 import { getPlatformBuildId } from "./native-context";
-import type { AnalyticsQueue, Collector, LabelStats } from "./analytics/collector";
+import type { AnalyticsQueue, Collector } from "./analytics/collector";
 
 type CollectorModule = typeof import("./analytics/collector");
 let collectorModule: Promise<CollectorModule | undefined> | undefined;
@@ -1416,7 +1416,7 @@ export class FetchBrain {
         // Same buyer hash as on events; undefined when analytics is inert or an input is missing.
         let reportClient: string | undefined;
         // Added to the run report only when the collector was active; 7b adds more keys here.
-        let reportAnalytics: { labels: Record<string, LabelStats> } | undefined;
+        let reportAnalytics: NonNullable<RunReport["analytics"]> | undefined;
         if (analyticsOn) {
           try {
             // Config and module load in parallel; the config wait is bounded so a slow
@@ -1488,7 +1488,7 @@ export class FetchBrain {
           if (analyticsQueue) {
             try {
               collector?.runFinished({ durationMs: Date.now() - runStats.startTime });
-              if (collector) reportAnalytics = { labels: collector.labelStats() };
+              if (collector) reportAnalytics = { labels: collector.labelStats(), ...collector.aggregateReport() };
             } catch (analyticsErr) {
               logger.debug(`Analytics skipped: ${analyticsErr}`);
             }

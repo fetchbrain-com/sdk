@@ -5,6 +5,10 @@ import { detectBlockType } from './block';
 import { generalizeUrlPath } from './url';
 import { hashClient as hashClientImpl, sanitizeContext as sanitizeContextImpl, sanitizeCustom } from './events';
 import { fingerprint, scrubMessage, topProjectFrame } from './scrub';
+import { Aggregates, BUCKETS, bucketOf, percentile } from './aggregates';
+import type { CustomStats, PatternStats } from './aggregates';
+
+export type { CustomStats, PatternStats } from './aggregates';
 
 export { AnalyticsQueue } from './queue';
 
@@ -47,30 +51,6 @@ export interface RequestRecord {
   blockedAttempts?: number;
   /** Context, or a thunk evaluated only when the event is kept (after sampling). */
   context?: Record<string, string | number> | (() => Record<string, string | number> | undefined);
-}
-
-// Log-bucket histogram: 32 buckets from 1 ms to 120 s. Bucket k holds values ≤ R^k.
-const BUCKETS = 32;
-const MAX_MS = 120_000;
-const LOG_R = Math.log(MAX_MS) / (BUCKETS - 1);
-
-function bucketOf(ms: number): number {
-  if (!(ms > 1)) return 0;
-  const k = Math.ceil(Math.log(ms) / LOG_R);
-  return k >= BUCKETS ? BUCKETS - 1 : k;
-}
-
-/** Upper edge of the bucket holding the p-th percentile, or undefined when empty. */
-function percentile(h: Uint32Array, total: number, p: number): number | undefined {
-  if (total === 0) return undefined;
-  const rank = Math.ceil(total * p);
-  let seen = 0;
-  for (let k = 0; k < BUCKETS; k++) {
-    seen += h[k];
-    // Geometric midpoint of the bucket (R^(k-1), R^k]; bucket 0 (≤1 ms) reports 1 ms.
-    if (seen >= rank) return k === 0 ? 1 : Math.round(Math.exp((k - 0.5) * LOG_R));
-  }
-  return MAX_MS;
 }
 
 const BLOCKED_STATUS = new Set([403, 429, 503]);
@@ -210,6 +190,7 @@ const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFin
 export class Collector {
   private seq = 0;
   private readonly labels = new Map<string, LabelState>();
+  private readonly aggregates = new Aggregates();
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly debug: (msg: string) => void;
@@ -301,7 +282,9 @@ export class Collector {
       }
     }
 
-    // Counted above whatever the sampling decision: labelStats() stays exact.
+    // Counted whatever the sampling decision: labelStats() and the aggregates stay exact.
+    const urlPattern = generalizeUrlPath(p.url);
+    this.aggregates.request(p.label, urlPattern, p.outcome, isNum(p.navMs) ? p.navMs : undefined);
     const keep = this.sampleRequest(p.outcome);
     if (keep === 0) return;
     let context: Record<string, string | number> | undefined;
@@ -322,7 +305,7 @@ export class Collector {
         retries: p.retries,
         statusCode: p.statusCode,
         domain: domainOf(p.url),
-        urlPattern: generalizeUrlPath(p.url),
+        urlPattern,
         navMs: p.navMs,
         handlerMs: p.handlerMs,
         recallMs: p.recallMs,
@@ -519,6 +502,7 @@ export class Collector {
       }
       return;
     }
+    if (!clean.name.startsWith('antibot.')) this.aggregates.custom(clean.name, label, clean.props);
     this.queue.push({
       name: clean.name,
       custom: true,
@@ -526,6 +510,11 @@ export class Collector {
       props: { ...clean.props, weight: undefined, context, ...this.props(label) } as BaseProps &
         Record<string, string | number | boolean>,
     });
+  }
+
+  /** Exact per-run URL-pattern and custom-event aggregates for the run report. */
+  aggregateReport(): { patterns: Record<string, PatternStats>; custom: Record<string, CustomStats> } {
+    return this.aggregates.toReport();
   }
 
   /** Exact counters per label (copies), with percentiles from the histograms. */
