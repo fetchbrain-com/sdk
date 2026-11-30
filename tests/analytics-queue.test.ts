@@ -1,0 +1,163 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { gunzipSync } from 'node:zlib';
+import { AnalyticsQueue } from '../src/analytics/queue';
+import type { AnalyticsEvent } from '../src/analytics/events';
+
+const ev = (seq: number): AnalyticsEvent => ({
+  name: 'record_pushed',
+  props: {
+    runId: 'r', seq, ts: seq, label: 'L', crawlerType: 'cheerio', sdkVersion: '0', platform: 'other', count: 1,
+  },
+});
+
+const decode = (gz: Uint8Array) => JSON.parse(gunzipSync(gz).toString()) as AnalyticsEvent[];
+
+// gzip runs on the real thread pool, so wait for it with real polling plus fake-time advances.
+async function settle(ms = 0) {
+  await vi.advanceTimersByTimeAsync(ms);
+  for (let i = 0; i < 20; i++) {
+    await new Promise<void>((r) => setImmediate(r));
+    await vi.advanceTimersByTimeAsync(0);
+  }
+}
+
+describe('AnalyticsQueue', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'Date'] });
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it('600 pushes: 250 + 250 immediately, 100 at the tick', async () => {
+    const sizes: number[] = [];
+    const q = new AnalyticsQueue(async (gz) => { sizes.push(decode(gz).length); return {}; });
+    q.start();
+    for (let i = 0; i < 600; i++) q.push(ev(i));
+    await settle();
+    expect(sizes).toEqual([250, 250]);
+    await settle(30_000);
+    expect(sizes).toEqual([250, 250, 100]);
+    await q.stop();
+  });
+
+  it('3 events wait for the tick; an empty buffer sends nothing', async () => {
+    const send = vi.fn(async () => ({}));
+    const q = new AnalyticsQueue(send);
+    q.start();
+    for (let i = 0; i < 3; i++) q.push(ev(i));
+    await settle(29_000);
+    expect(send).not.toHaveBeenCalled();
+    await settle(1_000);
+    expect(send).toHaveBeenCalledTimes(1);
+    await settle(30_000);
+    expect(send).toHaveBeenCalledTimes(1);
+    await q.stop();
+  });
+
+  it('setBeforeFlush events join the next batch', async () => {
+    const batches: AnalyticsEvent[][] = [];
+    const q = new AnalyticsQueue(async (gz) => { batches.push(decode(gz)); return {}; });
+    q.setBeforeFlush(() => [ev(99)]);
+    q.start();
+    q.push(ev(1));
+    await settle(30_000);
+    expect(batches[0].map((e) => e.props.seq)).toEqual([1, 99]);
+    await q.stop();
+  });
+
+  it('bounded ring: 10,001 pushes with a never-resolving send drops exactly 1', () => {
+    const q = new AnalyticsQueue(() => new Promise(() => {}));
+    for (let i = 0; i < 10_001; i++) q.push(ev(i));
+    expect(q.dropped).toBe(1);
+    expect(q.size).toBeLessThanOrEqual(10_000);
+  });
+
+  it('failed sends back off instead of looping', async () => {
+    const send = vi.fn(async () => { throw new Error('down'); });
+    const q = new AnalyticsQueue(send as never);
+    q.start();
+    for (let i = 0; i < 300; i++) q.push(ev(i));
+    await settle();
+    for (let i = 0; i < 30; i++) await settle(1_000);
+    expect(send.mock.calls.length).toBeLessThanOrEqual(4);
+    expect(send.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(q.size).toBe(300);
+    await q.stop();
+  });
+
+  it('stop() with a hanging send resolves within 2000 ms of fake time', async () => {
+    const q = new AnalyticsQueue(() => new Promise(() => {}));
+    q.start();
+    q.push(ev(1));
+    let done = false;
+    const p = q.stop().then(() => { done = true; });
+    await settle(1_900);
+    expect(done).toBe(false);
+    await settle(200);
+    await p;
+    expect(done).toBe(true);
+  });
+
+  it('timer is unref\'d', () => {
+    const q = new AnalyticsQueue(async () => ({}));
+    q.start();
+    const t = (q as unknown as { timer: { hasRef(): boolean } }).timer;
+    expect(t.hasRef()).toBe(false);
+    void q.stop();
+  });
+
+  it('start -> stop -> start still sends a pushed event', async () => {
+    const send = vi.fn(async () => ({}));
+    const q = new AnalyticsQueue(send);
+    q.start();
+    await q.stop();
+    q.start();
+    q.push(ev(1));
+    await settle(30_000);
+    expect(send).toHaveBeenCalledTimes(1);
+    await q.stop();
+  });
+
+  it('server pauseUntil suspends sends; sampleRate hint is kept', async () => {
+    const send = vi.fn(async () => ({ pauseUntil: Date.now() + 60_000, sampleRate: 0.5 }));
+    const q = new AnalyticsQueue(send);
+    q.start();
+    q.push(ev(1));
+    await settle(30_000);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(q.sampleRate).toBe(0.5);
+    q.push(ev(2));
+    await settle(29_000); // t=59s, still paused
+    expect(send).toHaveBeenCalledTimes(1);
+    await settle(31_000);
+    expect(send).toHaveBeenCalledTimes(2);
+    await q.stop();
+  });
+
+  it('wrap builds the envelope with a per-batch seq; a retried batch keeps its seq', async () => {
+    const payloads: any[] = [];
+    let fail = true;
+    const q = new AnalyticsQueue(
+      async (gz) => {
+        payloads.push(JSON.parse(gunzipSync(gz).toString()));
+        return fail ? null : {};
+      },
+      { wrap: (events, seq) => ({ runId: 'r1', seq, events }) },
+    );
+    q.start();
+    for (let i = 0; i < 250; i++) q.push(ev(i));
+    await settle();
+    expect(payloads.length).toBe(1);
+    fail = false;
+    await settle(5_000);
+    expect(payloads.length).toBe(2);
+    expect(payloads[1].seq).toBe(payloads[0].seq);
+    expect(payloads[1].events).toEqual(payloads[0].events);
+    expect(payloads[1].runId).toBe('r1');
+    for (let i = 0; i < 250; i++) q.push(ev(1000 + i));
+    await settle();
+    expect(payloads.length).toBe(3);
+    expect(payloads[2].seq).toBe(payloads[0].seq + 1);
+    expect(payloads[2].events).toHaveLength(250);
+    await q.stop();
+  });
+});

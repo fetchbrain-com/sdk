@@ -692,6 +692,72 @@ export class FetchBrainClient {
   }
 
   /**
+   * Ship one gzipped analytics batch. Never throws: any failure returns null,
+   * and an open breaker or rejected key returns null without a request.
+   */
+  async postAnalyticsEvents(
+    body: Uint8Array,
+    _runId: string, // identity travels in the gzipped body, not a header
+  ): Promise<{ sampleRate?: number; pauseUntil?: number } | null> {
+    if (this.recallBlocked()) return null;
+    try {
+      const response = await this.makeRequest<{ sampleRate?: number; pauseUntil?: number } | null>(
+        "/v1/analytics/events",
+        {
+          method: "POST",
+          body: body as unknown as RequestInit["body"],
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Encoding": "gzip",
+          },
+        },
+        DEFAULT_LEARN_TIMEOUT,
+      );
+      this.circuitBreaker.recordSuccess();
+      const out: { sampleRate?: number; pauseUntil?: number } = {};
+      if (response && typeof response.sampleRate === "number") out.sampleRate = response.sampleRate;
+      if (response && typeof response.pauseUntil === "number") out.pauseUntil = response.pauseUntil;
+      return out;
+    } catch (error) {
+      this.noteRefusal(error);
+      if (isOutage(error)) this.circuitBreaker.recordFailure();
+      this.logger.debug("Analytics events post failed:", error);
+      return null;
+    }
+  }
+
+  /** Fetch the analytics config for this key. Never throws: failure returns null. */
+  async getAnalyticsConfig(): Promise<{
+    salt: string;
+    sampleRate: number;
+    pauseUntil?: number;
+    enabled: boolean;
+  } | null> {
+    if (this.recallBlocked()) return null;
+    try {
+      const r = await this.makeRequest<{
+        salt?: unknown;
+        sampleRate?: unknown;
+        pauseUntil?: unknown;
+        enabled?: unknown;
+      }>("/v1/analytics/config", { method: "GET" });
+      this.circuitBreaker.recordSuccess();
+      if (!r || typeof r.salt !== "string" || typeof r.enabled !== "boolean") return null;
+      return {
+        salt: r.salt,
+        sampleRate: typeof r.sampleRate === "number" ? r.sampleRate : 1,
+        ...(typeof r.pauseUntil === "number" ? { pauseUntil: r.pauseUntil } : {}),
+        enabled: r.enabled,
+      };
+    } catch (error) {
+      this.noteRefusal(error);
+      if (isOutage(error)) this.circuitBreaker.recordFailure();
+      this.logger.debug("Analytics config fetch failed:", error);
+      return null;
+    }
+  }
+
+  /**
    * Make an HTTP request to the API
    */
   private async makeRequest<T>(
