@@ -433,19 +433,24 @@ console.log(res.sources);  // scored sources
 ```
 
 Pick the model that writes the answer with `model` — the default is Gemma 4
-26B (`"gemma-4-26b"`, included on every plan; `"llama-3.3-70b"` is also
-included). Premium models like
-`"kimi-k2.5"` and `"kimi-k2.6"` use extra ask credits and need a paid plan,
-and `"byok"` answers with your own linked provider model (configured in the
-dashboard, billed to your provider):
+26B (`"gemma-4-26b"`, 1 Ask credit, on every plan). Larger models use more
+Ask credits per answer — `"llama-3.3-70b"` uses 2 on every plan; `"qwen3.8-27b"`
+(3) and `"glm-5.3"` (5) need a paid plan — and `"byok"` answers with your own
+linked provider model (configured in the dashboard, billed to your provider,
+1 Ask credit). The dashboard's model picker shows each model's credits.
 
 ```typescript
 const res = await client.ask("blue widgets under $50", {
   answer: true,
-  model: "llama-3.3-70b", // or "kimi-k2.5" / "byok" on paid plans
+  model: "llama-3.3-70b", // or "glm-5.3" / "byok" on paid plans
 });
-console.log(res.model); // slug actually used (reveals fallbacks)
+console.log(res.model);    // slug actually used
+console.log(res.credits);  // Ask credits this ask used
+console.log(res.fallback); // "busy" | "unavailable" when the default answered instead
 ```
+
+If the model you picked is busy or unavailable, the default model answers
+instead and `fallback` says why; you're charged the default's credits.
 
 An answer can take tens of seconds, so `ask()` waits up to 60s by default.
 Change that for every call with the `askTimeout` option, or for one call
@@ -837,7 +842,7 @@ It depends on where they run. Memory is always private to your account.
   `FETCHBRAIN_SCRAPER_ID` (see [Name your scraper](#name-your-scraper-scraper)).
 - **A named scraper** (anywhere, including Apify) only sees its own memory.
 - **Ask Your Brain in the dashboard** (and `ask()` calls with no platform
-  context) answers across everything your account has indexed.
+  context) answers across every page Ask can read in your account.
 
 **What leaves my process?**
 Your requests (minus `Authorization`, `Cookie` and `Set-Cookie` headers),

@@ -155,9 +155,9 @@ describe('MockFetchBrain', () => {
       await brain.seed("https://x.com/p1", { title: "Blue Widget" });
       const res = await brain.ask("blue widget", {
         answer: true,
-        model: "kimi-k2.5",
+        model: "glm-5.3",
       });
-      expect(res.model).toBe("kimi-k2.5");
+      expect(res.model).toBe("glm-5.3");
     });
 
     it('reports the default model in answer mode when none is requested', async () => {
@@ -170,7 +170,7 @@ describe('MockFetchBrain', () => {
     it('omits model outside answer mode', async () => {
       const brain = new MockFetchBrain();
       await brain.seed("https://x.com/p1", { title: "Blue Widget" });
-      const res = await brain.ask("blue widget", { model: "kimi-k2.5" });
+      const res = await brain.ask("blue widget", { model: "glm-5.3" });
       expect(res.model).toBeUndefined();
     });
   });

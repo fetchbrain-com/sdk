@@ -328,6 +328,13 @@ export interface AskResponse {
   error?: string;
   /** Slug of the generation model actually used (answer mode; reveals fallbacks). */
   model?: string;
+  /** Ask credits this ask used (present when status is "ok"). */
+  credits?: number;
+  /**
+   * Why `model` isn't the one you asked for: "busy" — it was at capacity;
+   * "unavailable" — it failed. The default model answered, at its own credits.
+   */
+  fallback?: "busy" | "unavailable";
 }
 
 /** Circuit breaker states */
