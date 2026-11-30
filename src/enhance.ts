@@ -1485,6 +1485,7 @@ export class FetchBrain {
           return result;
         } finally {
           // Final analytics flush: bounded (2 s), never throws into the run.
+          let analyticsStop: Promise<void> | undefined;
           if (analyticsQueue) {
             try {
               collector?.runFinished({ durationMs: Date.now() - runStats.startTime });
@@ -1492,11 +1493,11 @@ export class FetchBrain {
             } catch (analyticsErr) {
               logger.debug(`Analytics skipped: ${analyticsErr}`);
             }
-            try {
-              await analyticsQueue.stop();
-            } catch (analyticsErr) {
+            // Runs alongside the learn flush and run report below, so its bounded wait
+            // (2 s) overlaps theirs instead of adding to the run end. Never rejects.
+            analyticsStop = analyticsQueue.stop().catch((analyticsErr: unknown) => {
               logger.debug(`Analytics flush skipped: ${analyticsErr}`);
-            }
+            });
             collector = undefined;
           }
           safeOnQuotaReached(client, undefined);
@@ -1624,6 +1625,7 @@ export class FetchBrain {
               logger.debug(`Run report skipped: ${reportErr}`);
             }
           }
+          await analyticsStop;
         }
       };
     }

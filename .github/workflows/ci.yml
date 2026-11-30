@@ -46,3 +46,34 @@ jobs:
           cache: "npm"
       - run: npm ci
       - run: npm run lint
+
+  analytics-size:
+    name: Analytics bundle size
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      # Builds, then fails if the lazily loaded analytics chunk is over 15,360 B gzipped.
+      - run: npm run size:analytics
+
+  analytics-bench:
+    name: Analytics performance gate
+    runs-on: ubuntu-latest
+    # 22 CheerioCrawler crawls of 50,000 requests (~1 min each): ~20 min locally, expect 25-35 min on a runner.
+    timeout-minutes: 50
+    env:
+      # The PlaywrightCrawler arm (5,000 requests) runs at ~25 req/s, ~3.2 min per
+      # crawl, ~30 min for its 10 crawls; it runs locally with `npm run bench:analytics`.
+      SKIP_BROWSER_BENCH: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      - run: npm run bench:analytics
