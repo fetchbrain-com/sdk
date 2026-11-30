@@ -76,4 +76,12 @@ describe("analytics client methods", () => {
     expect(f.mock.calls.length).toBe(analyticsCalls + 1); // recall still reaches the API
     expect(r).toBeDefined();
   });
+
+  it("non-JSON 2xx replies do not trip the analytics breaker", async () => {
+    const f = vi.fn(async () => new Response("<html>", { status: 200 }));
+    vi.stubGlobal("fetch", f);
+    const c = mk();
+    for (let i = 0; i < 6; i++) expect(await c.postAnalyticsEvents(body, "r")).toBeNull();
+    expect(f.mock.calls.length).toBe(6); // breaker never opened: every call reached fetch
+  });
 });

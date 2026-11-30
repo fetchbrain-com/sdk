@@ -226,4 +226,61 @@ describe('AnalyticsQueue', () => {
     expect(send).toHaveBeenCalledTimes(2);
     await q.stop();
   });
+
+  it('a batch that always fails is dropped after exactly 5 attempts and the next batch is sent', async () => {
+    const seen: number[][] = [];
+    const q = new AnalyticsQueue(async (gz) => {
+      const ids = decode(gz).map((e) => e.props.seq);
+      seen.push(ids);
+      return ids.includes(0) ? null : {};
+    }, { compress, maxBatch: 2 });
+    q.start();
+    q.push(ev(0)); q.push(ev(1)); // batch A, always refused
+    await settle();
+    for (let i = 0; i < 20; i++) await settle(10_000);
+    expect(seen.filter((b) => b.includes(0))).toHaveLength(5);
+    expect(q.dropped).toBe(2);
+    q.push(ev(2)); q.push(ev(3));
+    await settle();
+    expect(seen[seen.length - 1]).toEqual([2, 3]);
+    expect(q.size).toBe(0);
+    await q.stop();
+  });
+
+  it('a batch older than the max age is dropped on its next failure', async () => {
+    const send = vi.fn(async () => null);
+    const q = new AnalyticsQueue(send as never, { compress, maxBatchAgeMs: 600_000 });
+    q.start();
+    q.push(ev(1));
+    await settle(30_000);
+    const before = send.mock.calls.length;
+    expect(before).toBeGreaterThanOrEqual(1);
+    expect(before).toBeLessThan(5);
+    await q.stop(); // no background retries
+    await settle(11 * 60_000);
+    q.start();
+    await settle(30_000);
+    expect(send.mock.calls.length).toBeGreaterThan(before);
+    expect(q.dropped).toBe(1);
+    expect(q.size).toBe(0);
+    await q.stop();
+  });
+
+  it('a 20 min server pause does not drop or count against a batch', async () => {
+    let n = 0;
+    const send = vi.fn(async () => (n++ === 0 ? { pauseUntil: Date.now() + 20 * 60_000 } : null));
+    const q = new AnalyticsQueue(send as never, { compress });
+    q.start();
+    q.push(ev(1));
+    await settle(30_000);
+    q.push(ev(2));
+    for (let i = 0; i < 19; i++) await settle(60_000);
+    expect(send).toHaveBeenCalledTimes(1); // paused the whole time
+    expect(q.dropped).toBe(0);
+    expect(q.size).toBe(1);
+    await settle(60_000);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(q.dropped).toBe(0); // first failed attempt after the pause, not aged out
+    await q.stop();
+  });
 });

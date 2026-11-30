@@ -107,9 +107,6 @@ function clampBatch(
  * count against the circuit breaker (client errors are the caller's fault,
  * not the API's — they shouldn't trip degradation for everyone).
  */
-/** 4xx replies that mean this exact batch can never be accepted; any other 4xx is retried. */
-const TERMINAL_ANALYTICS_STATUSES = new Set([400, 413, 415, 422]);
-
 class ApiError extends Error {
   constructor(
     public readonly status: number,
@@ -123,6 +120,17 @@ class ApiError extends Error {
   ) {
     super(`API error: ${status} ${statusText}`);
     this.name = "ApiError";
+  }
+}
+
+/** 4xx replies that mean this exact batch can never be accepted; any other 4xx is retried. */
+const TERMINAL_ANALYTICS_STATUSES = new Set([400, 413, 415, 422]);
+
+/** A 2xx whose body is not what our API sends (e.g. a proxy's HTML page): not an outage. */
+class BadReplyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BadReplyError";
   }
 }
 
@@ -704,8 +712,9 @@ export class FetchBrainClient {
 
   /**
    * Ship one gzipped analytics batch. Never throws. null = retry later (outage,
-   * breaker open, key rejected, 403, 429 without Retry-After); `{ drop: true }` =
-   * the server permanently refused this batch (other 4xx), so discard it.
+   * breaker open, key rejected, other 4xx, 429 without Retry-After, bad 2xx body);
+   * `{ drop: true }` = the server permanently refused this batch (400/413/415/422),
+   * so discard it.
    */
   async postAnalyticsEvents(
     body: Uint8Array,
@@ -736,6 +745,9 @@ export class FetchBrainClient {
       this.noteRefusal(error);
       if (signal?.aborted) {
         return null; // cancelled by the queue, not an API failure
+      } else if (error instanceof BadReplyError) {
+        this.logger.debug("Analytics reply was not JSON:", error);
+        return null; // retried (bounded by the queue), but not an outage
       } else if (isOutage(error)) {
         this.analyticsCircuitBreaker.recordFailure();
       } else if (error instanceof ApiError) {
@@ -899,10 +911,10 @@ export class FetchBrainClient {
         try {
           parsed = JSON.parse(text);
         } catch {
-          throw new Error("Unexpected non-JSON reply");
+          throw new BadReplyError("Unexpected non-JSON reply");
         }
         if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new Error("Unexpected reply shape");
+          throw new BadReplyError("Unexpected reply shape");
         }
         return parsed as T;
       }

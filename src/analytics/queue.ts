@@ -14,6 +14,10 @@ export interface QueueOptions {
   wrap?: (events: AnalyticsEvent[], seq: number) => unknown;
   /** Compressor; default async zlib gzip. Injectable so tests need no real thread-pool work. */
   compress?: (json: string) => Promise<Uint8Array>;
+  /** A batch is dropped after this many failed attempts (default 5)... */
+  maxBatchAttempts?: number;
+  /** ...or this long after its first attempt (default 10 min), whichever comes first. */
+  maxBatchAgeMs?: number;
 }
 
 /** `drop: true` = the server permanently refused this batch (terminal 4xx): discard it. null = retry later. */
@@ -30,6 +34,15 @@ const BACKOFF_MAX_MS = 60_000;
  * crawler's hot path. push() is O(1) and never awaits or serializes. Events
  * stay in the ring until a send succeeds; when it is full the oldest drop.
  */
+interface Job {
+  seq: number;
+  batch: AnalyticsEvent[];
+  b0: number;
+  n: number;
+  attempts: number;
+  firstAt: number;
+}
+
 export class AnalyticsQueue {
   dropped = 0;
   sampleRate = 1;
@@ -40,9 +53,11 @@ export class AnalyticsQueue {
   private readonly finalFlushTimeoutMs: number;
   private readonly wrap: (events: AnalyticsEvent[], seq: number) => unknown;
   private readonly compress: (json: string) => Promise<Uint8Array>;
+  private readonly maxBatchAttempts: number;
+  private readonly maxBatchAgeMs: number;
   private nextSeq = 0;
   // A batch whose send failed: retried as-is with the same seq so the server overwrites one chunk.
-  private pending: { seq: number; batch: AnalyticsEvent[]; b0: number; n: number } | undefined;
+  private pending: Job | undefined;
 
   private readonly ring: (AnalyticsEvent | undefined)[];
   // Absolute indexes: the oldest event is `startIdx`, the next write is `endIdx`.
@@ -57,7 +72,7 @@ export class AnalyticsQueue {
   private notBefore = 0; // backoff gate
   private pausedUntil = 0; // server pause gate
   private abort: AbortController | undefined;
-  private current: { seq: number; batch: AnalyticsEvent[]; b0: number; n: number } | undefined;
+  private current: Job | undefined;
   private beforeFlush: (() => AnalyticsEvent[]) | undefined;
 
   constructor(
@@ -68,6 +83,8 @@ export class AnalyticsQueue {
     this.flushMs = opts.flushMs ?? 30_000;
     this.capacity = opts.capacity ?? 10_000;
     this.finalFlushTimeoutMs = opts.finalFlushTimeoutMs ?? 2_000;
+    this.maxBatchAttempts = opts.maxBatchAttempts ?? 5;
+    this.maxBatchAgeMs = opts.maxBatchAgeMs ?? 600_000;
     this.compress = opts.compress ?? ((j) => gzipAsync(j));
     this.wrap = opts.wrap ?? ((events) => events);
     this.ring = new Array<AnalyticsEvent | undefined>(this.capacity);
@@ -199,7 +216,7 @@ export class AnalyticsQueue {
       const batch: AnalyticsEvent[] = [];
       for (let i = 0; i < n; i++) batch.push(this.ring[(b0 + i) % this.capacity] as AnalyticsEvent);
       for (const e of extras) batch.push(e);
-      job = { seq: this.nextSeq++, batch, b0, n };
+      job = { seq: this.nextSeq++, batch, b0, n, attempts: 0, firstAt: Date.now() };
     }
     this.current = job;
     const ac = new AbortController();
@@ -228,6 +245,17 @@ export class AnalyticsQueue {
     this.current = undefined;
 
     if (result === null) {
+      job.attempts++;
+      // Bounded retries: a batch that keeps failing must not block the ring forever.
+      // (A server pause is not a failure, so it never counts here; firstAt starts at the first attempt.)
+      if (job.attempts >= this.maxBatchAttempts || Date.now() - job.firstAt >= this.maxBatchAgeMs) {
+        this.dropped += job.batch.length;
+        this.pending = undefined;
+        this.consume(job.b0, job.n);
+        this.failures = 0;
+        this.notBefore = 0;
+        return true;
+      }
       this.failures++;
       const delay = Math.min(BACKOFF_BASE_MS * 2 ** (this.failures - 1), BACKOFF_MAX_MS);
       this.notBefore = Date.now() + delay;
