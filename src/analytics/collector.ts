@@ -3,7 +3,7 @@ import type { AnalyticsEvent, BaseProps, Outcome } from './events';
 import type { AnalyticsQueue } from './queue';
 import { detectBlockType } from './block';
 import { generalizeUrlPath } from './url';
-import { hashClient as hashClientImpl, sanitizeContext as sanitizeContextImpl, sanitizeCustom } from './events';
+import { OVERFLOW_KEY, hashClient as hashClientImpl, sanitizeContext as sanitizeContextImpl, sanitizeCustom } from './events';
 import { fingerprint, scrubMessage, topProjectFrame } from './scrub';
 import { Aggregates, BUCKETS, bucketOf, percentile } from './aggregates';
 import type { CustomStats, PatternStats } from './aggregates';
@@ -58,7 +58,6 @@ const BLOCKED_STATUS = new Set([403, 429, 503]);
 const BLOCKED_MESSAGE_TYPES = new Set(['captcha', 'blocked', '429']);
 
 const MAX_LABELS = 50;
-const OTHER_LABEL = '_other';
 const MAX_STATUS_CODES = 20;
 const MAX_CHILD_LABELS = 50;
 
@@ -145,6 +144,8 @@ interface LabelState {
   handlerN: number;
 }
 
+const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
+
 function newLabelState(): LabelState {
   return {
     stats: {
@@ -159,8 +160,9 @@ function newLabelState(): LabelState {
       retries: 0,
       records: 0,
       bytes: 0,
-      enqueued: {},
-      alreadyQueued: {},
+      // Keyed by developer labels: no prototype, so "__proto__" is an ordinary key.
+      enqueued: Object.create(null) as Record<string, number>,
+      alreadyQueued: Object.create(null) as Record<string, number>,
       status: {},
     },
     pendingRecords: 0,
@@ -234,7 +236,7 @@ export class Collector {
   private label(label: string): LabelState {
     let s = this.labels.get(label);
     if (s) return s;
-    const key = this.labels.size < MAX_LABELS ? label : OTHER_LABEL;
+    const key = this.labels.size < MAX_LABELS ? label : OVERFLOW_KEY;
     s = this.labels.get(key);
     if (!s) {
       s = newLabelState();
@@ -387,11 +389,11 @@ export class Collector {
     if (added + already === 0) return;
     const st = this.label(parentLabel).stats;
     const child =
-      childLabel in st.enqueued || childLabel in st.alreadyQueued || Object.keys(st.enqueued).length < MAX_CHILD_LABELS
+      hasOwn(st.enqueued, childLabel) || hasOwn(st.alreadyQueued, childLabel) || Object.keys(st.enqueued).length < MAX_CHILD_LABELS
         ? childLabel
-        : OTHER_LABEL;
-    st.enqueued[child] = (st.enqueued[child] ?? 0) + added;
-    st.alreadyQueued[child] = (st.alreadyQueued[child] ?? 0) + already;
+        : OVERFLOW_KEY;
+    st.enqueued[child] = (hasOwn(st.enqueued, child) ? st.enqueued[child] : 0) + added;
+    st.alreadyQueued[child] = (hasOwn(st.alreadyQueued, child) ? st.alreadyQueued[child] : 0) + already;
     this.queue.push({
       name: 'enqueued',
       props: { childLabel: child, count: added, alreadyQueued: already, ...this.props(parentLabel) },
@@ -491,17 +493,17 @@ export class Collector {
   }
 
   /**
-   * A developer event. Never sampled. Invalid names/props are dropped; a rejected
-   * reserved `antibot.*` event logs one debug line per name per run.
+   * A developer event. Never sampled. Invalid names/props are dropped; each rejected
+   * name (reserved, fixed, or invalid) logs one debug line per run.
    */
   capture(name: string, props?: Record<string, unknown>, label = '', context?: Record<string, string | number>): void {
     const clean = sanitizeCustom(name, props);
     if (!clean) {
-      if (typeof name === 'string' && name.startsWith('antibot.')) {
+      if (typeof name === 'string' && name.length > 0) {
         const key = name.slice(0, 64);
         if (!this.rejectedNames.has(key) && this.rejectedNames.size < MAX_REJECTED_NAMES_LOGGED) {
           this.rejectedNames.add(key);
-          this.debug(`Analytics: reserved event "${key}" rejected (unknown name or invalid props)`);
+          this.debug(`Analytics: event "${key}" rejected (reserved or invalid name, or invalid props)`);
         }
       }
       return;

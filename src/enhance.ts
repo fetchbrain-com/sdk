@@ -140,7 +140,8 @@ function nextRunId(): string {
  * their string form; anything else counts as unlabeled. Never throws.
  */
 function labelText(label: unknown): string | undefined {
-  if (typeof label === "string") return label;
+  // A leading "~" is dropped: analytics reserves "~"-prefixed keys for its overflow bucket.
+  if (typeof label === "string") return label.replace(/^[\s~]+/, "");
   if (typeof label === "number" || typeof label === "boolean") return String(label);
   return undefined;
 }
@@ -351,7 +352,8 @@ function childLabelOf(r: unknown): string {
 }
 
 function tallyAdd(t: FanOutTally, label: string, added: number, already: number): void {
-  const key = t.has(label) || t.size < MAX_TALLY_LABELS ? label : "_other";
+  // OVERFLOW_KEY in analytics/events.ts (not imported: enhance never loads analytics statically).
+  const key = t.has(label) || t.size < MAX_TALLY_LABELS ? label : "~other";
   const cur = t.get(key);
   if (cur) {
     cur[0] += added;

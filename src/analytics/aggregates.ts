@@ -1,6 +1,7 @@
 // Exact per-run aggregates for the run report: URL patterns and developer events.
 // Fed before any sampling decision, so counts are exact for the run.
 import type { Outcome } from './events';
+import { OVERFLOW_KEY } from './events';
 
 // Log-bucket histogram: 32 buckets from 1 ms to 120 s. Bucket k holds values ≤ R^k.
 export const BUCKETS = 32;
@@ -36,7 +37,7 @@ export interface PatternStats {
 }
 
 export type PropStats =
-  | { kind: 's'; top: Record<string, number> }
+  | { kind: 's'; top: Record<string, number>; other?: number }
   | { kind: 'n'; sum: number; min: number; max: number }
   | { kind: 'b'; true: number; false: number };
 
@@ -46,13 +47,11 @@ export interface CustomStats {
   props: Record<string, PropStats>;
 }
 
-const OTHER = 'other';
-const OTHER_LABEL = '_other';
 const REPORT_PATTERNS = 50;
 // Live state holds at most this many patterns (128 B histogram each); later new
-// patterns fold into "other" immediately. The report keeps the top 50 by request
+// patterns fold into the overflow bucket immediately. The report keeps the top 50 by request
 // count among those held, so a pattern first seen after the bound is only
-// visible inside "other". Memory stays bounded for million-request runs.
+// visible inside the overflow bucket. Memory stays bounded for million-request runs.
 const MAX_LIVE_PATTERNS = 300;
 const MAX_NAMES = 50;
 const MAX_PROPS = 10;
@@ -74,7 +73,7 @@ function newPattern(label: string): PatternState {
 }
 
 type PropState =
-  | { kind: 's'; top: Map<string, number> }
+  | { kind: 's'; top: Map<string, number>; other: number }
   | { kind: 'n'; sum: number; min: number; max: number }
   | { kind: 'b'; true: number; false: number };
 
@@ -140,7 +139,7 @@ export class Aggregates {
       }
     }
     c.count += w;
-    const lk = c.labels.has(label) || c.labels.size < MAX_LABELS_PER_NAME ? label : OTHER_LABEL;
+    const lk = c.labels.has(label) || c.labels.size < MAX_LABELS_PER_NAME ? label : OVERFLOW_KEY;
     c.labels.set(lk, (c.labels.get(lk) ?? 0) + w);
 
     for (const key of Object.keys(props)) {
@@ -150,7 +149,7 @@ export class Aggregates {
         if (c.props.size >= MAX_PROPS) continue;
         ps =
           typeof v === 'string'
-            ? { kind: 's', top: new Map() }
+            ? { kind: 's', top: new Map(), other: 0 }
             : typeof v === 'number'
               ? { kind: 'n', sum: 0, min: Infinity, max: -Infinity }
               : { kind: 'b', true: 0, false: 0 };
@@ -158,9 +157,10 @@ export class Aggregates {
       }
       // First kind seen wins; a mismatched value is ignored.
       if (ps.kind === 's' && typeof v === 'string') {
-        // Top 20 by first-seen (bounded state); later distinct values go to "other".
-        const k = ps.top.has(v) || ps.top.size < MAX_TOP ? v : OTHER;
-        ps.top.set(k, (ps.top.get(k) ?? 0) + w);
+        // Top 20 by first-seen (bounded state); later distinct values count in `other`,
+        // never under a key (a developer value can be any string, "other" included).
+        if (ps.top.has(v) || ps.top.size < MAX_TOP) ps.top.set(v, (ps.top.get(v) ?? 0) + w);
+        else ps.other += w;
       } else if (ps.kind === 'n' && typeof v === 'number' && Number.isFinite(v)) {
         ps.sum += v * w;
         if (v < ps.min) ps.min = v;
@@ -189,12 +189,12 @@ export class Aggregates {
         o.navN += p.navN;
         for (let i = 0; i < BUCKETS; i++) o.nav[i] += p.nav[i];
       }
-      patterns[OTHER] = toStats(o);
+      patterns[OVERFLOW_KEY] = toStats(o);
     }
 
     const custom: Record<string, CustomStats> = {};
     for (const [n, c] of this.custom_) custom[n] = customReport(c);
-    if (this.otherName) custom[OTHER] = customReport(this.otherName);
+    if (this.otherName) custom[OVERFLOW_KEY] = customReport(this.otherName);
     return { patterns, custom };
   }
 }
@@ -202,7 +202,7 @@ export class Aggregates {
 function customReport(c: CustomState): CustomStats {
   const props: Record<string, PropStats> = {};
   for (const [k, p] of c.props) {
-    if (p.kind === 's') props[k] = { kind: 's', top: Object.fromEntries(p.top) };
+    if (p.kind === 's') props[k] = p.other > 0 ? { kind: 's', top: Object.fromEntries(p.top), other: p.other } : { kind: 's', top: Object.fromEntries(p.top) };
     else if (p.kind === 'n') props[k] = p.min > p.max ? { kind: 'n', sum: 0, min: 0, max: 0 } : { ...p };
     else props[k] = { ...p };
   }

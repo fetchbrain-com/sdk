@@ -49,6 +49,26 @@ const MAX_NAME = 64;
 
 const KEY_RE = /^[A-Za-z0-9_.-]{1,40}$/;
 
+/**
+ * The overflow bucket's key in every capped name/label/pattern map of the run report.
+ * Developer input can never produce it: custom event names starting with "~" are
+ * rejected, and a leading "~" is stripped from request labels before they are counted.
+ * (URL patterns always start with "/".) Overflow of string prop values is carried in
+ * a separate `other` count instead, since those values are unrestricted.
+ */
+export const OVERFLOW_KEY = '~other';
+
+/** Names the SDK emits itself; a custom event can't borrow them (the API drops them). */
+const FIXED_EVENTS = new Set([
+  'run_started',
+  'run_finished',
+  'request',
+  'enqueued',
+  'record_pushed',
+  'error',
+  'quota_reached',
+]);
+
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
@@ -106,6 +126,7 @@ export function sanitizeCustom(
   props: unknown,
 ): { name: string; props: Record<string, string | number | boolean> } | null {
   if (typeof name !== 'string' || name.length === 0 || name.length > MAX_NAME) return null;
+  if (name.startsWith('~') || FIXED_EVENTS.has(name)) return null;
   try {
     const src = isPlainObject(props) ? props : {};
     const out: Record<string, PropValue> = {};
