@@ -126,7 +126,7 @@ class ApiError extends Error {
 /** 4xx replies that mean this exact batch can never be accepted; any other 4xx is retried. */
 const TERMINAL_ANALYTICS_STATUSES = new Set([400, 413, 415, 422]);
 
-/** A 2xx whose body is not what our API sends (e.g. a proxy's HTML page): not an outage. */
+/** A 2xx whose body is not what our API sends (e.g. a proxy's HTML page). */
 class BadReplyError extends Error {
   constructor(message: string) {
     super(message);
@@ -746,8 +746,9 @@ export class FetchBrainClient {
       if (signal?.aborted) {
         return null; // cancelled by the queue, not an API failure
       } else if (error instanceof BadReplyError) {
+        this.analyticsCircuitBreaker.recordFailure(); // analytics breaker only, never recall/learn
         this.logger.debug("Analytics reply was not JSON:", error);
-        return null; // retried (bounded by the queue), but not an outage
+        return null; // retried (bounded by the queue)
       } else if (isOutage(error)) {
         this.analyticsCircuitBreaker.recordFailure();
       } else if (error instanceof ApiError) {
@@ -784,12 +785,16 @@ export class FetchBrainClient {
         enabled?: unknown;
       }>("/v1/analytics/config", { method: "GET" });
       this.analyticsCircuitBreaker.recordSuccess();
-      if (!r || typeof r.salt !== "string" || typeof r.enabled !== "boolean") return null;
+      if (!r || typeof r.enabled !== "boolean") return null;
+      // `enabled` decides first: a disabled reply is honoured whether or not it carries a salt.
+      // An enabled reply without a salt still returns (salt ""), so the caller omits `client`.
+      const salt = typeof r.salt === "string" ? r.salt : "";
+      if (!r.enabled) return { enabled: false, salt, sampleRate: 1 };
       return {
-        salt: r.salt,
+        salt,
         sampleRate: typeof r.sampleRate === "number" ? r.sampleRate : 1,
         ...(typeof r.pauseUntil === "number" ? { pauseUntil: r.pauseUntil } : {}),
-        enabled: r.enabled,
+        enabled: true,
       };
     } catch (error) {
       this.noteRefusal(error);

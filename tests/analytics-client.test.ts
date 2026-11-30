@@ -77,11 +77,25 @@ describe("analytics client methods", () => {
     expect(r).toBeDefined();
   });
 
-  it("non-JSON 2xx replies do not trip the analytics breaker", async () => {
-    const f = vi.fn(async () => new Response("<html>", { status: 200 }));
+  it("5 non-JSON 2xx replies open the analytics breaker only, not recall's", async () => {
+    const f = vi.fn(async (url: string) =>
+      url.includes("/v1/analytics") ? new Response("<html>", { status: 200 }) : new Response(JSON.stringify({ known: [], unknown: ["0"] }), { status: 200 }));
     vi.stubGlobal("fetch", f);
     const c = mk();
-    for (let i = 0; i < 6; i++) expect(await c.postAnalyticsEvents(body, "r")).toBeNull();
-    expect(f.mock.calls.length).toBe(6); // breaker never opened: every call reached fetch
+    for (let i = 0; i < 5; i++) expect(await c.postAnalyticsEvents(body, "r")).toBeNull();
+    const calls = f.mock.calls.length;
+    expect(await c.postAnalyticsEvents(body, "r")).toBeNull();
+    expect(f.mock.calls.length).toBe(calls); // open: no request
+    await c.recall({ url: "https://example.com/a" } as never);
+    expect(f.mock.calls.length).toBe(calls + 1); // recall breaker still closed
+  });
+
+  it("getAnalyticsConfig honours enabled before salt", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ enabled: false }), { status: 200 })));
+    expect(await mk().getAnalyticsConfig()).toMatchObject({ enabled: false, salt: "" });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ enabled: true, sampleRate: 0.5 }), { status: 200 })));
+    expect(await mk().getAnalyticsConfig()).toEqual({ enabled: true, salt: "", sampleRate: 0.5 });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ salt: "s" }), { status: 200 })));
+    expect(await mk().getAnalyticsConfig()).toBeNull();
   });
 });

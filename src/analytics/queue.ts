@@ -252,21 +252,20 @@ export class AnalyticsQueue {
 
     if (result === null) {
       job.attempts++;
+      // Backoff keeps escalating across dropped batches; only a successful send resets it.
+      this.failures++;
+      const delay = Math.min(BACKOFF_BASE_MS * 2 ** (this.failures - 1), BACKOFF_MAX_MS);
+      this.notBefore = Date.now() + delay;
       // Bounded retries: a batch that keeps failing must not block the ring forever.
       // (A server pause is not a failure, so it never counts here; firstAt starts at the first attempt.)
       if (job.attempts >= this.maxBatchAttempts || Date.now() - job.firstAt >= this.maxBatchAgeMs) {
         this.dropped += job.batch.length;
         this.pending = undefined;
         this.consume(job.b0, job.n);
-        this.failures = 0;
-        this.notBefore = 0;
-        return true;
+      } else {
+        this.pending = job; // keeps its seq and aggregated events for the retry
       }
-      this.failures++;
-      const delay = Math.min(BACKOFF_BASE_MS * 2 ** (this.failures - 1), BACKOFF_MAX_MS);
-      this.notBefore = Date.now() + delay;
-      this.pending = job; // keeps its seq and aggregated events for the retry
-      return false;
+      return false; // flush() schedules the next attempt at notBefore
     }
 
     this.failures = 0;

@@ -280,7 +280,7 @@ describe('AnalyticsQueue', () => {
     await q.stop();
   });
 
-  it('a 20 min server pause does not drop or count against a batch', async () => {
+  it('a server pause holds a not-yet-sent batch and does not age it', async () => {
     let n = 0;
     const send = vi.fn(async () => (n++ === 0 ? { pauseUntil: Date.now() + 20 * 60_000 } : null));
     const q = new AnalyticsQueue(send as never, { compress });
@@ -295,6 +295,33 @@ describe('AnalyticsQueue', () => {
     await settle(60_000);
     expect(send).toHaveBeenCalledTimes(2);
     expect(q.dropped).toBe(0); // first failed attempt after the pause, not aged out
+    await q.stop();
+  });
+
+  it('dropping an exhausted batch keeps the backoff; a success resets it', async () => {
+    let ok = false;
+    const times: number[] = [];
+    const t0 = Date.now();
+    const send = vi.fn(async () => { times.push(Date.now() - t0); return ok ? {} : null; });
+    const q = new AnalyticsQueue(send as never, { compress, maxBatch: 1 });
+    q.start();
+    q.push(ev(1)); // batch A: 5 attempts at 0, 5, 15, 35, 75 s, then dropped
+    await settle();
+    await settle(75_000);
+    expect(send).toHaveBeenCalledTimes(5);
+    expect(q.dropped).toBe(1);
+    q.push(ev(2)); // batch B: the 5th failure set a 60 s backoff, so no immediate attempt
+    await settle(30_000);
+    expect(send).toHaveBeenCalledTimes(5);
+    await settle(31_000);
+    expect(send).toHaveBeenCalledTimes(6);
+    expect(times[5] - times[4]).toBeGreaterThanOrEqual(60_000);
+    ok = true;
+    await settle(60_000);
+    expect(q.size).toBe(0);
+    q.push(ev(3)); // success reset the backoff: sent at once
+    await settle();
+    expect(send.mock.calls.length).toBeGreaterThanOrEqual(8);
     await q.stop();
   });
 });
