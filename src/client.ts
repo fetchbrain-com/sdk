@@ -189,6 +189,8 @@ export class FetchBrainClient {
    * and an open recall breaker must not block ask.
    */
   private askCircuitBreaker: CircuitBreaker;
+  /** Analytics has its own breaker: an analytics-only outage must not degrade recall/learn. */
+  private analyticsCircuitBreaker: CircuitBreaker;
   private batcher: RequestBatcher;
   private learnBatcher: LearnBatcher;
   private logger: Logger;
@@ -259,6 +261,11 @@ export class FetchBrainClient {
       this.config.circuitBreaker,
       this.logger,
       "Ask",
+    );
+    this.analyticsCircuitBreaker = new CircuitBreaker(
+      this.config.circuitBreaker,
+      this.logger,
+      "Analytics",
     );
 
     // Each batcher's maxSize is clamped to its endpoint's per-request cap — an
@@ -692,16 +699,18 @@ export class FetchBrainClient {
   }
 
   /**
-   * Ship one gzipped analytics batch. Never throws: any failure returns null,
-   * and an open breaker or rejected key returns null without a request.
+   * Ship one gzipped analytics batch. Never throws. null = retry later (outage,
+   * breaker open, key rejected, 403, 429 without Retry-After); `{ drop: true }` =
+   * the server permanently refused this batch (other 4xx), so discard it.
    */
   async postAnalyticsEvents(
     body: Uint8Array,
     _runId: string, // identity travels in the gzipped body, not a header
-  ): Promise<{ sampleRate?: number; pauseUntil?: number } | null> {
-    if (this.recallBlocked()) return null;
+    signal?: AbortSignal,
+  ): Promise<{ sampleRate?: number; pauseUntil?: number; drop?: boolean } | null> {
+    if (this.isKeyRejected() || this.analyticsCircuitBreaker.isOpen()) return null;
     try {
-      const response = await this.makeRequest<{ sampleRate?: number; pauseUntil?: number } | null>(
+      const response = await this.makeRequest<{ sampleRate?: unknown; pauseUntil?: unknown } | null>(
         "/v1/analytics/events",
         {
           method: "POST",
@@ -712,15 +721,27 @@ export class FetchBrainClient {
           },
         },
         DEFAULT_LEARN_TIMEOUT,
+        { signal, lenientBody: true },
       );
-      this.circuitBreaker.recordSuccess();
+      this.analyticsCircuitBreaker.recordSuccess();
       const out: { sampleRate?: number; pauseUntil?: number } = {};
       if (response && typeof response.sampleRate === "number") out.sampleRate = response.sampleRate;
       if (response && typeof response.pauseUntil === "number") out.pauseUntil = response.pauseUntil;
       return out;
     } catch (error) {
       this.noteRefusal(error);
-      if (isOutage(error)) this.circuitBreaker.recordFailure();
+      if (signal?.aborted) {
+        return null; // cancelled by the queue, not an API failure
+      } else if (isOutage(error)) {
+        this.analyticsCircuitBreaker.recordFailure();
+      } else if (error instanceof ApiError) {
+        if (error.status === 429) {
+          if (error.retryAfterSec) return { pauseUntil: Date.now() + error.retryAfterSec * 1000 };
+        } else if (error.status !== 401 && error.status !== 403) {
+          this.logger.debug("Analytics batch refused:", error);
+          return { drop: true };
+        }
+      }
       this.logger.debug("Analytics events post failed:", error);
       return null;
     }
@@ -733,7 +754,7 @@ export class FetchBrainClient {
     pauseUntil?: number;
     enabled: boolean;
   } | null> {
-    if (this.recallBlocked()) return null;
+    if ((this.isKeyRejected() || this.analyticsCircuitBreaker.isOpen())) return null;
     try {
       const r = await this.makeRequest<{
         salt?: unknown;
@@ -741,7 +762,7 @@ export class FetchBrainClient {
         pauseUntil?: unknown;
         enabled?: unknown;
       }>("/v1/analytics/config", { method: "GET" });
-      this.circuitBreaker.recordSuccess();
+      this.analyticsCircuitBreaker.recordSuccess();
       if (!r || typeof r.salt !== "string" || typeof r.enabled !== "boolean") return null;
       return {
         salt: r.salt,
@@ -751,7 +772,7 @@ export class FetchBrainClient {
       };
     } catch (error) {
       this.noteRefusal(error);
-      if (isOutage(error)) this.circuitBreaker.recordFailure();
+      if (isOutage(error)) this.analyticsCircuitBreaker.recordFailure();
       this.logger.debug("Analytics config fetch failed:", error);
       return null;
     }
@@ -764,10 +785,17 @@ export class FetchBrainClient {
     path: string,
     options: RequestInit,
     timeout?: number,
+    extra?: { signal?: AbortSignal; lenientBody?: boolean },
   ): Promise<T> {
     const url = `${this.config.baseUrl}${path}`;
 
     const controller = new AbortController();
+    const external = extra?.signal;
+    const onExternalAbort = () => controller.abort();
+    if (external) {
+      if (external.aborted) controller.abort();
+      else external.addEventListener("abort", onExternalAbort, { once: true });
+    }
     const timeoutId = setTimeout(
       () => controller.abort(),
       timeout ?? this.config.timeout,
@@ -853,9 +881,19 @@ export class FetchBrainClient {
         );
       }
 
+      if (extra?.lenientBody) {
+        // A 2xx with an empty or non-JSON body is still a success.
+        const text = await readBody(response, (r) => r.text());
+        try {
+          return (text ? JSON.parse(text) : {}) as T;
+        } catch {
+          return {} as T;
+        }
+      }
       return (await readBody(response, (r) => r.json())) as T;
     } finally {
       clearTimeout(timeoutId);
+      external?.removeEventListener("abort", onExternalAbort);
     }
   }
 

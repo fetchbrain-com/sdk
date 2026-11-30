@@ -14,8 +14,11 @@ export interface QueueOptions {
   wrap?: (events: AnalyticsEvent[], seq: number) => unknown;
 }
 
-type SendResult = { sampleRate?: number; pauseUntil?: number } | null;
-type Send = (gz: Uint8Array) => Promise<SendResult>;
+/** `drop: true` = the server permanently refused this batch (terminal 4xx): discard it. null = retry later. */
+type SendResult = { sampleRate?: number; pauseUntil?: number; drop?: boolean } | null;
+type Send = (gz: Uint8Array, signal: AbortSignal) => Promise<SendResult>;
+
+const MAX_PAUSE_MS = 24 * 60 * 60 * 1000;
 
 const BACKOFF_BASE_MS = 5_000;
 const BACKOFF_MAX_MS = 60_000;
@@ -50,6 +53,8 @@ export class AnalyticsQueue {
   private failures = 0;
   private notBefore = 0; // backoff gate
   private pausedUntil = 0; // server pause gate
+  private abort: AbortController | undefined;
+  private current: { seq: number; batch: AnalyticsEvent[]; b0: number; n: number } | undefined;
   private beforeFlush: (() => AnalyticsEvent[]) | undefined;
 
   constructor(
@@ -81,7 +86,7 @@ export class AnalyticsQueue {
     }
     this.ring[this.endIdx % this.capacity] = e;
     this.endIdx++;
-    if (this.endIdx - this.startIdx >= this.maxBatch && !this.inflight) this.kick();
+    if (this.endIdx - this.startIdx >= this.maxBatch && this.canKick()) this.kick();
   }
 
   start(): void {
@@ -107,10 +112,23 @@ export class AnalyticsQueue {
       // never throws into the caller's shutdown path
     } finally {
       if (deadline) clearTimeout(deadline);
-      // Abandon a send that outlived the deadline so a later start() is not stuck behind it.
-      this.generation++;
-      this.inflight = undefined;
+      // Cancel work that outlived the deadline: stale results are discarded (generation),
+      // the request is aborted, and the batch is kept so a later start() retries it with the same seq.
+      if (this.inflight) {
+        this.generation++;
+        this.abort?.abort();
+        if (this.current && !this.pending) this.pending = this.current;
+        this.current = undefined;
+        this.inflight = undefined;
+      }
     }
+  }
+
+  /** Synchronous gate so a gated push() allocates nothing. */
+  private canKick(): boolean {
+    if (this.inflight || !this.timer) return false;
+    const now = Date.now();
+    return now >= this.notBefore && now >= this.pausedUntil;
   }
 
   private kick(): void {
@@ -118,7 +136,9 @@ export class AnalyticsQueue {
   }
 
   private async drain(): Promise<void> {
+    const gen = this.generation;
     if (this.inflight) await this.inflight.catch(() => false);
+    if (gen !== this.generation) return; // abandoned by stop()'s deadline
     await this.flush(true);
   }
 
@@ -129,11 +149,12 @@ export class AnalyticsQueue {
     const run = (async () => {
       let ok = true;
       for (;;) {
+        if (gen !== this.generation) return false;
         const now = Date.now();
         if (now < this.pausedUntil) return ok;
         if (!final && now < this.notBefore) return ok;
-        ok = await this.sendOne();
-        if (!ok) return false;
+        ok = await this.sendOne(gen);
+        if (!ok || gen !== this.generation) return false;
         const left = this.size;
         if (left === 0 || (!final && left < this.maxBatch)) return true;
       }
@@ -159,7 +180,7 @@ export class AnalyticsQueue {
   }
 
   /** Build and send one batch. True on success or when there was nothing to send. */
-  private async sendOne(): Promise<boolean> {
+  private async sendOne(gen: number): Promise<boolean> {
     let job = this.pending;
     if (!job) {
       let extras: AnalyticsEvent[] = [];
@@ -176,23 +197,31 @@ export class AnalyticsQueue {
       for (const e of extras) batch.push(e);
       job = { seq: this.nextSeq++, batch, b0, n };
     }
+    this.current = job;
+    const ac = new AbortController();
+    this.abort = ac;
 
     let gz: Uint8Array;
     try {
       gz = await gzipAsync(JSON.stringify(this.wrap(job.batch, job.seq)));
     } catch {
+      if (gen !== this.generation) return false;
       // An unserializable batch would fail forever: discard it.
+      this.current = undefined;
       this.pending = undefined;
       this.consume(job.b0, job.n);
       return true;
     }
 
+    if (gen !== this.generation) return false;
     let result: SendResult = null;
     try {
-      result = await this.send(gz);
+      result = await this.send(gz, ac.signal);
     } catch {
       result = null;
     }
+    if (gen !== this.generation) return false; // abandoned by stop(): discard
+    this.current = undefined;
 
     if (result === null) {
       this.failures++;
@@ -204,8 +233,16 @@ export class AnalyticsQueue {
 
     this.failures = 0;
     this.notBefore = 0;
+    if (typeof result.pauseUntil === 'number') {
+      this.pausedUntil = Math.max(this.pausedUntil, Math.min(result.pauseUntil, Date.now() + MAX_PAUSE_MS));
+    }
+    if (result.drop) {
+      this.dropped += job.batch.length;
+      this.pending = undefined;
+      this.consume(job.b0, job.n);
+      return true;
+    }
     if (typeof result.sampleRate === 'number') this.sampleRate = result.sampleRate;
-    if (typeof result.pauseUntil === 'number') this.pausedUntil = Math.max(this.pausedUntil, result.pauseUntil);
     this.pending = undefined;
     this.consume(job.b0, job.n);
     return true;

@@ -29,7 +29,7 @@ describe('AnalyticsQueue', () => {
 
   it('600 pushes: 250 + 250 immediately, 100 at the tick', async () => {
     const sizes: number[] = [];
-    const q = new AnalyticsQueue(async (gz) => { sizes.push(decode(gz).length); return {}; });
+    const q = new AnalyticsQueue(async (gz, _s) => { sizes.push(decode(gz).length); return {}; });
     q.start();
     for (let i = 0; i < 600; i++) q.push(ev(i));
     await settle();
@@ -55,7 +55,7 @@ describe('AnalyticsQueue', () => {
 
   it('setBeforeFlush events join the next batch', async () => {
     const batches: AnalyticsEvent[][] = [];
-    const q = new AnalyticsQueue(async (gz) => { batches.push(decode(gz)); return {}; });
+    const q = new AnalyticsQueue(async (gz, _s) => { batches.push(decode(gz)); return {}; });
     q.setBeforeFlush(() => [ev(99)]);
     q.start();
     q.push(ev(1));
@@ -137,7 +137,7 @@ describe('AnalyticsQueue', () => {
     const payloads: any[] = [];
     let fail = true;
     const q = new AnalyticsQueue(
-      async (gz) => {
+      async (gz, _s) => {
         payloads.push(JSON.parse(gunzipSync(gz).toString()));
         return fail ? null : {};
       },
@@ -158,6 +158,74 @@ describe('AnalyticsQueue', () => {
     expect(payloads.length).toBe(3);
     expect(payloads[2].seq).toBe(payloads[0].seq + 1);
     expect(payloads[2].events).toHaveLength(250);
+    await q.stop();
+  });
+
+  it('stop() aborts a hung send; a late resolve changes nothing; restart sends one fresh batch', async () => {
+    let signal: AbortSignal | undefined;
+    let release: (v: null) => void = () => {};
+    const payloads: any[] = [];
+    let hang = true;
+    const send = vi.fn((gz: Uint8Array, sig: AbortSignal) => {
+      payloads.push(JSON.parse(gunzipSync(gz).toString()));
+      if (!hang) return Promise.resolve({});
+      signal = sig;
+      return new Promise<null>((r) => { release = r; });
+    });
+    const q = new AnalyticsQueue(send as never, { wrap: (events, seq) => ({ seq, events }) });
+    q.start();
+    q.push(ev(1));
+    await settle(30_000);
+    expect(send).toHaveBeenCalledTimes(1);
+    let done = false;
+    const p = q.stop().then(() => { done = true; });
+    await settle(2_000);
+    await p;
+    expect(done).toBe(true);
+    expect(signal?.aborted).toBe(true);
+    release(null); // late settle of the abandoned send
+    await settle(60_000);
+    expect(send).toHaveBeenCalledTimes(1);
+    hang = false;
+    q.start();
+    q.push(ev(2));
+    await settle(30_000);
+    expect(send).toHaveBeenCalledTimes(2);
+    // the abandoned batch is retried with its original seq, holding both events
+    expect(payloads[1].seq).toBe(payloads[0].seq);
+    expect(payloads[1].events.map((e: AnalyticsEvent) => e.props.seq)).toEqual([1]);
+    await settle(30_000);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(payloads[2].seq).toBe(payloads[0].seq + 1);
+    expect(payloads[2].events.map((e: AnalyticsEvent) => e.props.seq)).toEqual([2]);
+    await q.stop();
+  });
+
+  it('a terminal drop discards the batch (counted) and the next batch is sent', async () => {
+    const seen: number[][] = [];
+    let first = true;
+    const q = new AnalyticsQueue(async (gz) => {
+      seen.push(decode(gz).map((e) => e.props.seq));
+      if (first) { first = false; return { drop: true }; }
+      return {};
+    }, { maxBatch: 2 });
+    q.start();
+    for (let i = 0; i < 4; i++) q.push(ev(i));
+    await settle();
+    expect(seen).toEqual([[0, 1], [2, 3]]);
+    expect(q.dropped).toBe(2);
+    await q.stop();
+  });
+
+  it('clamps a huge pauseUntil to 24 h', async () => {
+    const send = vi.fn(async () => ({ pauseUntil: Date.now() + 10 * 365 * 24 * 3600 * 1000 }));
+    const q = new AnalyticsQueue(send);
+    q.start();
+    q.push(ev(1));
+    await settle(30_000);
+    q.push(ev(2));
+    await settle(24 * 3600 * 1000 + 31_000);
+    expect(send).toHaveBeenCalledTimes(2);
     await q.stop();
   });
 });
