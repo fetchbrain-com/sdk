@@ -140,8 +140,7 @@ function nextRunId(): string {
  * their string form; anything else counts as unlabeled. Never throws.
  */
 function labelText(label: unknown): string | undefined {
-  // A leading "~" is dropped: analytics reserves "~"-prefixed keys for its overflow bucket.
-  if (typeof label === "string") return label.replace(/^[\s~]+/, "");
+  if (typeof label === "string") return label;
   if (typeof label === "number" || typeof label === "boolean") return String(label);
   return undefined;
 }
@@ -149,6 +148,19 @@ function labelText(label: unknown): string | undefined {
 function reportLabel(label?: unknown): string {
   const trimmed = (labelText(label) ?? "").trim().slice(0, REPORT_LABEL_MAX_CHARS);
   return trimmed || NO_LABEL;
+}
+
+/**
+ * A label as analytics counts it. A leading "~" is dropped because analytics reserves
+ * "~"-prefixed keys for its overflow bucket. Analytics paths only: memory (recall, learn,
+ * the run report, the developer's callbacks) keeps the label exactly as given.
+ */
+function analyticsLabelText(label: unknown): string {
+  return (labelText(label) ?? "").replace(/^[\s~]+/, "").trim().slice(0, REPORT_LABEL_MAX_CHARS);
+}
+
+function analyticsLabel(label?: unknown): string {
+  return analyticsLabelText(label) || NO_LABEL;
 }
 
 const pct = (rate: number) => `${Math.round(rate * 100)}%`;
@@ -344,8 +356,7 @@ function childLabelOf(r: unknown): string {
   if (!r || typeof r !== "object") return DEFAULT_CHILD_LABEL;
   try {
     const o = r as { label?: unknown; userData?: { label?: unknown } };
-    const text = labelText(o.label ?? o.userData?.label)?.trim().slice(0, REPORT_LABEL_MAX_CHARS);
-    return text || DEFAULT_CHILD_LABEL;
+    return analyticsLabelText(o.label ?? o.userData?.label) || DEFAULT_CHILD_LABEL;
   } catch {
     return DEFAULT_CHILD_LABEL;
   }
@@ -680,7 +691,7 @@ export class FetchBrain {
       const blockedAttempts = blockedByRequest.get(key) ?? 0;
       if (blockedAttempts) blockedByRequest.delete(key);
       c.request({
-        label: reportLabel(request.label),
+        label: analyticsLabel(request.label),
         outcome,
         retries: typeof request.retryCount === "number" ? request.retryCount : 0,
         url: request.url,
@@ -969,7 +980,7 @@ export class FetchBrain {
       // Track request
       runStats.totalRequests++;
       // Analytics label of this request (only computed while analytics is on for the run).
-      const aLabel = collector ? reportLabel(label) : NO_LABEL;
+      const aLabel = collector ? analyticsLabel(label) : NO_LABEL;
 
       // Bypass: this label opts out of FetchBrain — run the original handler live with no
       // recall round-trip and no learn interception. Cheapest possible path for dynamic
@@ -1378,7 +1389,7 @@ export class FetchBrain {
             const { a, blockType } = noteFailure(c, ctx, args[1]);
             const req = ctx.request as AnalyticsRequest;
             // Errors are recorded at the final failure only (one per failed request).
-            c.error(reportLabel(req.label), args[1], contextFor(c, a, req));
+            c.error(analyticsLabel(req.label), args[1], contextFor(c, a, req));
             emitRequest(c, ctx as unknown as { request: AnalyticsRequest }, a, blockType ? "blocked" : "failed", blockType);
           } catch (analyticsErr) {
             logger.debug(`Analytics skipped: ${analyticsErr}`);

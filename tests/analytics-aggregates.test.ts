@@ -265,4 +265,33 @@ describe("run report body", () => {
     expect(an.custom.other.count).toBe(3);
     expect(an.custom.other.props.s).toEqual({ kind: "s", top: { other: 3 } });
   });
+
+  it("the ~ strip is analytics-only: memory gets the label exactly as given", { timeout: 30_000 }, async () => {
+    const reports: any[] = [];
+    const memoryBodies: string[] = [];
+    vi.spyOn(globalThis, "fetch" as any).mockImplementation((async (input: any, init?: RequestInit) => {
+      const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
+      if (path === "/v1/analytics/config") return new Response(JSON.stringify({ enabled: true, sampleRate: 1, salt: "s" }), { status: 200 });
+      if (path === "/v1/analytics/events") return new Response("{}", { status: 200 });
+      const raw = typeof init?.body === "string" ? init.body : "";
+      const body = raw ? JSON.parse(raw) : undefined;
+      if (path === "/v1/recall") {
+        memoryBodies.push(raw);
+        return new Response(JSON.stringify({ known: [], unknown: body.items.map((i: any) => i.ref) }), { status: 200 });
+      }
+      if (path === "/v1/learn") memoryBodies.push(raw);
+      if (path === "/v1/runs") reports.push(body);
+      return new Response(JSON.stringify({ received: true, learned: 1, status: "success" }), { status: 200 });
+    }) as any);
+    const crawler = new CheerioCrawler(
+      { requestHandler: async (ctx: any) => void (await ctx.pushData({ ok: 1 })) },
+      new Configuration({ persistStorage: false, purgeOnStart: true }),
+    );
+    FetchBrain.enhance(crawler, { apiKey: "fb_test_key", analytics: { enabled: true } });
+    await crawler.run([{ url: `${serverUrl}/p/1`, label: "~detail" }]);
+    expect(memoryBodies.length).toBeGreaterThan(0);
+    expect(memoryBodies.some((b) => b.includes('"label":"~detail"'))).toBe(true);
+    expect(memoryBodies.some((b) => b.includes('"label":"detail"'))).toBe(false);
+    expect(reports[0].analytics.labels.detail.requests).toBe(1);
+  });
 });

@@ -60,6 +60,9 @@ export function startSeqFromEnv(env: NodeJS.ProcessEnv = process.env, now = Date
  * not a failure, so it never counts toward the attempt limit or the backoff.
  * null = failed: retry later with backoff.
  */
+/** A batch rate limited this many times is given up (counted), even inside maxBatchAgeMs. */
+export const MAX_RATE_LIMITED_RESENDS = 30;
+
 type SendResult = { sampleRate?: number; pauseUntil?: number; drop?: boolean; retry?: boolean } | null;
 type Send = (gz: Uint8Array, signal: AbortSignal) => Promise<SendResult>;
 
@@ -79,6 +82,8 @@ interface Job {
   b0: number;
   n: number;
   attempts: number;
+  /** Rate-limited resends so far; capped by MAX_RATE_LIMITED_RESENDS as well as by batch age. */
+  limited: number;
   firstAt: number;
   /** The batch's serialized payload, until it is compressed. */
   json?: string;
@@ -286,23 +291,25 @@ export class AnalyticsQueue {
       const batch: AnalyticsEvent[] = [];
       for (let i = 0; i < n; i++) batch.push(this.ring[(b0 + i) % this.capacity] as AnalyticsEvent);
       for (const e of extras) batch.push(e);
-      const seq = this.nextSeq++;
+      const seq = this.nextSeq;
       let built: { json: string; k: number };
       try {
         built = this.serialize(batch, seq);
       } catch {
-        // An unserializable batch would fail forever: discard it.
+        // An unserializable batch would fail forever: discard it, counted. Its seq was never sent, so it is reused.
+        this.dropped += batch.length;
         this.consume(b0, n);
         return true;
       }
+      this.nextSeq++;
       this.cut = built.k < batch.length;
       if (built.k < n) {
         // Cut inside the ring part: later ring events stay queued, every extra waits in carry.
         this.setCarry(extras.concat(this.carry));
-        job = { seq, batch: batch.slice(0, built.k), b0, n: built.k, attempts: 0, firstAt: Date.now(), json: built.json };
+        job = { seq, batch: batch.slice(0, built.k), b0, n: built.k, attempts: 0, limited: 0, firstAt: Date.now(), json: built.json };
       } else {
         if (built.k < batch.length) this.setCarry(extras.slice(built.k - n).concat(this.carry));
-        job = { seq, batch: batch.slice(0, built.k), b0, n, attempts: 0, firstAt: Date.now(), json: built.json };
+        job = { seq, batch: batch.slice(0, built.k), b0, n, attempts: 0, limited: 0, firstAt: Date.now(), json: built.json };
       }
     }
     this.current = job;
@@ -319,7 +326,8 @@ export class AnalyticsQueue {
       gz = job.gz;
     } catch {
       if (gen !== this.generation) return false;
-      // An unserializable batch would fail forever: discard it.
+      // An uncompressible batch would fail forever: discard it, counted.
+      this.dropped += job.batch.length;
       this.current = undefined;
       this.pending = undefined;
       this.consume(job.b0, job.n);
@@ -356,8 +364,9 @@ export class AnalyticsQueue {
 
     if (result.retry) {
       if (typeof result.pauseUntil === 'number') this.pause(result.pauseUntil);
-      if (Date.now() - job.firstAt >= this.maxBatchAgeMs) {
-        // Rate limited for longer than a failing batch may live: give it up, counted.
+      job.limited++;
+      if (job.limited >= MAX_RATE_LIMITED_RESENDS || Date.now() - job.firstAt >= this.maxBatchAgeMs) {
+        // Rate limited too often, or for longer than a failing batch may live: give it up, counted.
         this.dropped += job.batch.length;
         this.pending = undefined;
         this.consume(job.b0, job.n);
