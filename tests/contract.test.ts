@@ -103,11 +103,11 @@ describe("ask wire contract", () => {
 
   it("forwards model in the ask body, and omits it when unset", async () => {
     const client = new FetchBrainClient({ apiKey: "fb_test_123" });
-    await client.ask("blue widgets", { answer: true, model: "kimi-k2.5" });
+    await client.ask("blue widgets", { answer: true, model: "glm-5.3" });
     const withModel = JSON.parse(
       (fetchMock.mock.calls[0][1] as RequestInit).body as string,
     );
-    expect(withModel.model).toBe("kimi-k2.5");
+    expect(withModel.model).toBe("glm-5.3");
 
     await client.ask("blue widgets", { answer: true });
     const withoutModel = JSON.parse(
@@ -124,16 +124,47 @@ describe("ask wire contract", () => {
           sources: [],
           status: "ok",
           answer: "…",
-          model: "llama-3.3-70b",
+          model: "gemma-4-26b",
+          credits: 1,
+          fallback: "busy",
         }),
         { status: 200 },
       ),
     );
     const res = await client.ask("blue widgets", {
       answer: true,
-      model: "kimi-k2.5",
+      model: "glm-5.3",
     });
-    expect(res.model).toBe("llama-3.3-70b");
+    expect(res.model).toBe("gemma-4-26b");
+    // Typed fields: the credits billed and why the default model answered.
+    const credits: number | undefined = res.credits;
+    const fallback: "busy" | "unavailable" | "provider_error" | undefined = res.fallback;
+    expect(credits).toBe(1);
+    expect(fallback).toBe("busy");
+  });
+
+  it("returns sources with provider_error and a code when your linked model didn't answer", async () => {
+    const client = new FetchBrainClient({ apiKey: "fb_test_123" });
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          sources: [{ score: 0.9, url: "https://shop.example/p/1", data: { title: "Blue Widget" } }],
+          status: "ok",
+          model: "byok",
+          credits: 1,
+          fallback: "provider_error",
+          code: "BYOK_KEY_INVALID",
+        }),
+        { status: 200 },
+      ),
+    );
+    const res = await client.ask("blue widgets", { answer: true, model: "byok" });
+    const code: "BYOK_KEY_INVALID" | "BYOK_PROVIDER_BUSY" | "BYOK_PROVIDER_FAILED" | undefined = res.code;
+    expect(res.status).toBe("ok");
+    expect(res.answer).toBeUndefined();
+    expect(res.sources).toHaveLength(1);
+    expect(res.fallback).toBe("provider_error");
+    expect(code).toBe("BYOK_KEY_INVALID");
   });
 
   it("surfaces a 4xx as rejected (with the server's error) WITHOUT tripping the circuit breaker", async () => {

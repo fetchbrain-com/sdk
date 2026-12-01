@@ -357,6 +357,17 @@ export interface AskResponse {
   error?: string;
   /** Slug of the generation model actually used (answer mode; reveals fallbacks). */
   model?: string;
+  /** Ask credits this ask used (present when status is "ok"). */
+  credits?: number;
+  /**
+   * Why `model` isn't the one you asked for: "busy" — it was at capacity;
+   * "unavailable" — it failed. The default model answered, at its own credits.
+   * "provider_error" — your linked model (`model: "byok"`) didn't answer: no
+   * `answer`, the `sources` are still returned, and `code` says why.
+   */
+  fallback?: "busy" | "unavailable" | "provider_error";
+  /** With `fallback: "provider_error"`: why your linked model didn't answer. */
+  code?: "BYOK_KEY_INVALID" | "BYOK_PROVIDER_BUSY" | "BYOK_PROVIDER_FAILED";
 }
 
 /** Circuit breaker states */

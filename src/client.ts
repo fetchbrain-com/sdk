@@ -494,7 +494,7 @@ export class FetchBrainClient {
    * Ask a natural-language question, answered from everything the account has learned
    *
    * `model` picks the generation model for answer mode from the server's
-   * menu (e.g. "llama-3.3-70b", "kimi-k2.5" — premium models cost extra ask
+   * menu (e.g. "llama-3.3-70b", "glm-5.3" — larger models use more Ask
    * credits), or "byok" to answer with your own linked provider model.
    * Omit it for the default model.
    *
