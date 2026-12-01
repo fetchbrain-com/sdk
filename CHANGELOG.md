@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-01
+
 ### Fixed
 - Request labels that start with `~` or spaces reach recall, learn, the run report and your
   callbacks exactly as given again. 0.12.0 stripped those leading characters.
