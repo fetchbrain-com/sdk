@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { AnalyticsQueue, MAX_BATCH_BYTES, startSeqFromEnv } from '../src/analytics/queue';
+import { AnalyticsQueue, MAX_BATCH_BYTES, MAX_RATE_LIMITED_RESENDS, startSeqFromEnv } from '../src/analytics/queue';
 import type { AnalyticsEvent } from '../src/analytics/events';
 
 const ev = (seq: number): AnalyticsEvent => ({
@@ -238,6 +238,39 @@ describe('AnalyticsQueue', () => {
     const calls = send.mock.calls.length;
     await settle(120_000);
     expect(send.mock.calls.length).toBe(calls); // nothing left to resend
+    await q.stop();
+  });
+
+  it('a batch rate limited MAX_RATE_LIMITED_RESENDS times is dropped and counted, even within the age limit', async () => {
+    const send = vi.fn(async () => ({ pauseUntil: Date.now() + 1_000, retry: true }));
+    const q = new AnalyticsQueue(send, { compress, maxBatchAgeMs: 3_600_000 });
+    q.start();
+    q.push(ev(1));
+    await settle(30_000);
+    for (let i = 0; i < MAX_RATE_LIMITED_RESENDS + 5; i++) await settle(1_000);
+    expect(send).toHaveBeenCalledTimes(MAX_RATE_LIMITED_RESENDS);
+    expect(q.dropped).toBe(1);
+    expect(q.size).toBe(0);
+    await q.stop();
+  });
+
+  it('an unserializable batch is counted as dropped and does not burn a seq', async () => {
+    const seqs: number[] = [];
+    const send = vi.fn(async (gz: Uint8Array) => {
+      seqs.push((JSON.parse(gunzipSync(gz).toString()) as { seq: number }).seq);
+      return {};
+    });
+    const q = new AnalyticsQueue(send, { compress, wrap: (events, seq) => ({ seq, events }) });
+    q.start();
+    const bad = ev(1) as AnalyticsEvent & { props: Record<string, unknown> };
+    bad.props.big = BigInt(1); // JSON.stringify throws on BigInt
+    q.push(bad);
+    await settle(30_000);
+    expect(q.dropped).toBe(1);
+    expect(send).not.toHaveBeenCalled();
+    q.push(ev(2));
+    await settle(30_000);
+    expect(seqs).toEqual([0]);
     await q.stop();
   });
 
