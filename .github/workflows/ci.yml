@@ -46,3 +46,18 @@ jobs:
           cache: "npm"
       - run: npm ci
       - run: npm run lint
+      - run: npm run typecheck
+
+  analytics-size:
+    name: Analytics bundle size
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      # Builds, then fails if the lazily loaded analytics chunk is over 15,360 B gzipped.
+      # (The analytics performance bench is in analytics-bench.yml, outside the publish path.)
+      - run: npm run size:analytics

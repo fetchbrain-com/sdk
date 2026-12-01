@@ -30,8 +30,9 @@ export {
   createFetchBrain,
   pushData,
   getCurrentContext,
+  capture,
 } from "./enhance";
-export type { FetchBrainContext } from "./enhance";
+export type { FetchBrainContext, CaptureFn, EnhancedClient } from "./enhance";
 export { FetchBrainClient } from "./client";
 
 // Supporting modules
@@ -39,13 +40,10 @@ export { CircuitBreaker } from "./circuit-breaker";
 export { RequestBatcher } from "./batch";
 export { createLogger } from "./logger";
 
-// Telemetry
-export { collectTelemetry, TelemetryBuffer } from "./telemetry";
-export type { CrawleeContext, RequestTiming } from "./telemetry";
-
 // Types
 export type {
   FetchBrainConfig,
+  AnalyticsConfig,
   MemoryDepth,
   RawRequest,
   RecallRequest,
@@ -69,9 +67,4 @@ export type {
   DriftItem,
   RunFlag,
   RunReport,
-  // Telemetry types
-  TelemetryConfig,
-  TelemetryData,
-  TelemetryRequest,
-  TelemetryResponse,
 } from "./types";

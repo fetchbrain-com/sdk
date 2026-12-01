@@ -47,9 +47,6 @@ function createFakeApi(knownUrls: Map<string, Record<string, unknown>>) {
         status: 200,
       });
     }
-    if (path === "/v1/telemetry") {
-      return new Response(JSON.stringify({ received: true }), { status: 200 });
-    }
     return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
   };
   return {

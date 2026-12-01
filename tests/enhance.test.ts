@@ -7,7 +7,6 @@ vi.mock("../src/client", () => {
   const mockQuery = vi.fn();
   const mockLearn = vi.fn();
   const mockStats = vi.fn();
-  const mockSendTelemetry = vi.fn();
 
   return {
     FetchBrainClient: vi.fn().mockImplementation(() => ({
@@ -15,7 +14,6 @@ vi.mock("../src/client", () => {
       learn: mockLearn,
       waitForLearnRoom: vi.fn().mockResolvedValue(true),
       stats: mockStats,
-      sendTelemetry: mockSendTelemetry,
       getConfig: () => ({}),
     })),
     setScrapeContext: vi.fn(),

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+- **Breaking:** the `telemetry` option (and `TelemetryConfig`, `TelemetryData`, `TelemetryRequest`,
+  `TelemetryResponse`, `collectTelemetry`, `TelemetryBuffer`, `sendTelemetry`). The SDK no longer
+  sends anything to `/v1/telemetry`.
+
+### Added
+- `recall` option (default `true`), independent of `learning`. With `recall: false` the SDK
+  never recalls or skips: every page is fetched, handled and learned, so change detection,
+  drift and run health work with zero risk to the crawl. Learns are sent with
+  `observe: true` and your `memory` depth, and the run summary (and the run report's
+  `lateRecalls`) shows how many fetches recall would have skipped. Requires the FetchBrain
+  API with observe-mode learn support.
+
 ## [0.11.0] - 2026-11-30
 
 ### Added

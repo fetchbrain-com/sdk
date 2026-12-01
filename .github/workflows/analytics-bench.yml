@@ -1,0 +1,45 @@
+# Analytics performance gate: `npm run bench:analytics`.
+# Kept out of ci.yml on purpose: publish.yml calls ci.yml, and this ~20-35 min bench
+# must not gate npm releases. It runs on PRs that touch the analytics path, nightly,
+# and on demand.
+
+name: Analytics bench
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/analytics/**"
+      - "src/enhance.ts"
+      - "bench/**"
+  schedule:
+    - cron: "17 3 * * *" # nightly, 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      browser:
+        description: "Also run the PlaywrightCrawler arm (5,000 requests, adds ~30 min)"
+        type: boolean
+        default: false
+
+jobs:
+  bench:
+    name: Analytics performance gate
+    runs-on: ubuntu-latest
+    # 22 CheerioCrawler crawls of 50,000 requests (~1 min each): ~20 min locally,
+    # expect 25-35 min on a runner; up to ~65 min with the browser arm.
+    timeout-minutes: 90
+    env:
+      # The PlaywrightCrawler arm runs at ~25 req/s (Crawlee + Playwright, with or
+      # without FetchBrain), ~3.2 min per 5,000-request crawl. It runs locally with
+      # `npm run bench:analytics`, or here on a manual dispatch with browser: true.
+      SKIP_BROWSER_BENCH: ${{ inputs.browser && '0' || '1' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      - if: ${{ inputs.browser }}
+        run: npx playwright install --with-deps chromium
+      - run: npm run bench:analytics

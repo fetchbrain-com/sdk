@@ -4,6 +4,8 @@
  * Type definitions for the FetchBrain SDK — memory for your scrapers.
  */
 
+import type { CustomStats, LabelStats, PatternStats } from "./analytics/collector";
+
 /** How far back the brain recalls: fresh=1h, recent=24h, standard=7d, deep=30d */
 export type MemoryDepth = "fresh" | "recent" | "standard" | "deep";
 
@@ -55,6 +57,14 @@ export interface RunReport {
   /** Pages handled outside FetchBrain (`skipLabels`). Per run() call. */
   bypassed?: number;
   labels?: Record<string, RunLabelCounts>;
+  /** Salted buyer hash (same as on analytics events). Omitted without a user id and account salt. */
+  client?: string;
+  /** Present only when analytics ran for this run. */
+  analytics?: {
+    labels: Record<string, LabelStats>;
+    patterns: Record<string, PatternStats>;
+    custom: Record<string, CustomStats>;
+  };
 }
 
 /** Change counts accumulated by a client, once per learn HTTP batch. */
@@ -63,12 +73,23 @@ export interface ChangeStats {
   unchanged: number;
   firstSeen: number;
   drift: DriftItem[];
+  /** recall:false: learned pages memory already knew. Optional for older snapshots. */
+  known?: number;
 }
 
 /** Configuration for FetchBrain SDK */
 export interface FetchBrainConfig {
   /** API key for authentication */
   apiKey: string;
+
+  /**
+   * Recall known pages and skip their fetches (default: true). With `false`
+   * FetchBrain never recalls or skips: every page is fetched, handled and learned
+   * (sent with `observe: true` and your `memory` depth), and the run summary shows
+   * how many fetches recall would have skipped. `alwaysRun` and `preRecall` have no
+   * effect. Independent of `learning`.
+   */
+  recall?: boolean;
 
   /**
    * Name this scraper so it gets its own memory (otherwise every scraper on
@@ -92,7 +113,7 @@ export interface FetchBrainConfig {
    * came back empty or failed. It contains exactly: the run id, start and end
    * timestamps, scraped/learned/recalled counts, per-label page counts
    * (scraped/empty/failed), and the build id only with `refreshOnRebuild`.
-   * No URLs or data. Default: true. Set false to disable. Separate from telemetry.
+   * No URLs or data. Default: true. Set false to disable.
    */
   reportRuns?: boolean;
 
@@ -122,8 +143,7 @@ export interface FetchBrainConfig {
    * never be remembered: unlike `alwaysRun` (which still recalls + can learn), these skip the
    * recall network round-trip and the learn write altogether, removing per-request overhead for
    * requests whose data is not worth remembering. Matches the request `label` (unlabeled = "default").
-   * A label listed in both `skipLabels` and `alwaysRun` is bypassed. Bypassed requests are also
-   * excluded from telemetry.
+   * A label listed in both `skipLabels` and `alwaysRun` is bypassed.
    */
   skipLabels?: string[];
 
@@ -217,12 +237,15 @@ export interface FetchBrainConfig {
    */
   circuitBreaker?: Partial<CircuitBreakerConfig>;
 
-  /**
-   * Telemetry configuration — opt-in, pseudonymous (sent with your API key).
-   * Helps improve proxy recommendations, detect blocks, optimize configs.
-   * Default: disabled. See the README "Telemetry (opt-in)" section for every field sent.
-   */
-  telemetry?: TelemetryConfig;
+  /** Scraper analytics. Off by default. */
+  analytics?: AnalyticsConfig;
+}
+
+/** Scraper analytics options. */
+export interface AnalyticsConfig {
+  enabled: boolean;
+  /** Up to 3 keys attached to each event for this request (values ≤64 characters). */
+  context?: (request: { url: string; label?: string; userData: Record<string, unknown> }) => Record<string, unknown>;
 }
 
 /**
@@ -283,6 +306,10 @@ export interface LearnRequest {
   entries: { request: RawRequest; data: LearnedData }[];
   build?: string;
   ignore?: string[];
+  /** recall:false: learn without the hot recall copy; the response reports `known`. */
+  observe?: boolean;
+  /** Memory depth `known` is judged against (recall:false). */
+  memory?: MemoryDepth;
 }
 
 /** Learn response from the API */
@@ -295,6 +322,8 @@ export interface LearnResponse {
   firstSeen?: number;
   changedByLabel?: Record<string, number>;
   drift?: DriftItem[];
+  /** recall:false: entries memory already knew (fetches recall would have skipped). */
+  known?: number;
 }
 
 /** Stats response from the API */
@@ -380,81 +409,4 @@ export interface Logger {
   info: (message: string, ...args: unknown[]) => void;
   warn: (message: string, ...args: unknown[]) => void;
   error: (message: string, ...args: unknown[]) => void;
-}
-
-// =============================================================================
-// TELEMETRY TYPES
-// =============================================================================
-
-/**
- * Telemetry configuration — opt-in, pseudonymous diagnostics sent with your API key.
- * When enabled, each sub-flag defaults to true.
- */
-export interface TelemetryConfig {
-  /** Enable telemetry collection (default: false — opt-in) */
-  enabled: boolean;
-
-  /** Share performance metrics: timings, retries, status codes, content size (default: true) */
-  sharePerformance?: boolean;
-
-  /** Share proxy info: country, locally-derived type, success (never proxy URL/IP) (default: true) */
-  shareProxyInfo?: boolean;
-
-  /** Share block indicators derived from status codes and error categories (default: true) */
-  shareSitePatterns?: boolean;
-}
-
-/**
- * Telemetry data collected from Crawlee context.
- * No raw URLs, bodies, proxy URLs/IPs or error messages. The hostname, generalized
- * path and request label are sent as-is, linked to your API key.
- */
-export interface TelemetryData {
-  // Request identification
-  domain: string; // URL hostname, plain text, e.g. "shop.example.com"
-  urlHash: string; // First 16 hex chars of an unsalted SHA-256 of the full URL (incl. query)
-  urlPattern?: string; // e.g. "/product/*" — numeric/UUID/20+ char segments replaced; other segments as-is
-
-  // Performance metrics
-  responseTimeMs?: number; // ms from when the SDK starts handling the request (incl. recall) until the handler finishes or the request fails
-  totalTimeMs?: number; // Same span as responseTimeMs
-  statusCode?: number; // HTTP status
-  contentSize?: number; // Response size in bytes
-  retryCount?: number; // Number of retries for this request
-
-  // Proxy information (no proxy URL or IP)
-  proxyCountry?: string; // e.g., "US"
-  proxyType?: string; // "datacenter" | "residential" | "mobile"
-  proxySuccess?: boolean; // Did this proxy work?
-
-  // Session state
-  sessionAge?: number; // Crawlee session usage count (success entries only)
-  sessionErrorScore?: number; // Crawlee session error score
-  cookieCount?: number; // Not currently collected (never populated)
-
-  // Blocking indicators
-  blocked?: boolean; // Request was blocked
-  blockType?: string; // "captcha" | "403" | "429" | "timeout"
-
-  // Crawler metadata
-  crawlerType?: string; // "cheerio" | "playwright" | "puppeteer"
-  requestLabel?: string; // Developer-defined label
-
-  // Timestamps
-  timestamp: string; // ISO timestamp
-}
-
-/**
- * Telemetry request to the API
- */
-export interface TelemetryRequest {
-  entries: TelemetryData[];
-}
-
-/**
- * Telemetry response from the API
- */
-export interface TelemetryResponse {
-  received: number;
-  status: "success" | "partial" | "error";
 }

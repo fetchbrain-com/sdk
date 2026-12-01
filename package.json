@@ -22,7 +22,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsup",
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsup",
     "dev": "tsup --watch",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -31,7 +31,9 @@
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build",
     "mock-server": "tsx src/mock/server.ts",
-    "prepare": "husky"
+    "prepare": "husky",
+    "bench:analytics": "tsx bench/analytics-bench.ts",
+    "size:analytics": "npm run build && node scripts/check-analytics-size.mjs"
   },
   "keywords": [
     "scraping",

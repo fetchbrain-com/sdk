@@ -94,7 +94,7 @@ That's it. Your handler only runs when there's something new to learn.
 - **Never breaks your crawl** — the circuit breaker degrades gracefully; an outage costs you optimization, not your crawl (one deliberate exception: [expired memory](#recall-at-enqueue-time-prerecall))
 - **Built for scale** — request batching and deduping for high-concurrency crawlers
 - **Crawlee-native** — CheerioCrawler, PlaywrightCrawler, and friends (browser crawlers — Playwright, Puppeteer — from 0.7.1; earlier versions did not apply FetchBrain to them. `AdaptivePlaywrightCrawler` is not supported yet)
-- **Transparent** — see exactly [what leaves your process](#what-leaves-your-process). Telemetry is **opt-in** and pseudonymous ([details](#telemetry-opt-in))
+- **Transparent** — see exactly [what leaves your process](#what-leaves-your-process).
 - **TypeScript-first** — full types, ESM + CJS; an API key is the only required option
 
 ## Who is it for?
@@ -243,6 +243,7 @@ interface FetchBrainConfig {
   scraper?: string; // Name this scraper so it gets its own memory (or set FETCHBRAIN_SCRAPER_ID)
   baseUrl?: string; // API URL (default: https://api.fetchbrain.com)
   memory?: MemoryDepth; // How far back the brain recalls (default: "recent")
+  recall?: boolean; // Recall known pages and skip their fetches; false = fetch and learn everything (default: true)
   learning?: boolean; // Teach the brain from scraped data (default: true)
   alwaysRun?: boolean | string | string[]; // Handlers that still run when a request is known (default: false)
   skipLabels?: string[]; // Labels that bypass FetchBrain entirely (default: none)
@@ -250,7 +251,7 @@ interface FetchBrainConfig {
   onRecalled?: (event: RecalledEvent) => void | Promise<void>; // Per-record hook when recalled data is delivered
   extractForLearning?: (data: unknown) => Record<string, unknown>; // Transform each record before it is learned
   refreshOnRebuild?: boolean; // Scope learn, recall and ask to the current build (*_BUILD_ID env var) (default: false)
-  timeout?: number; // Handler-time recall, stats and telemetry timeout in ms, 1-2147483647 (default: 1500)
+  timeout?: number; // Handler-time recall and stats timeout in ms, 1-2147483647 (default: 1500)
   askTimeout?: number; // ask() timeout in ms, 1-2147483647 (default: 60000); a per-call `timeout` wins
   batch?: { maxSize?: number; maxWait?: number }; // Request batching (default: 50 items / 50ms)
   circuitBreaker?: {
@@ -258,7 +259,6 @@ interface FetchBrainConfig {
     resetTimeout?: number; // ms before a retry is allowed (default: 30000)
     successThreshold?: number; // Successes to close it again (default: 1)
   };
-  telemetry?: TelemetryConfig; // Opt-in telemetry (default: { enabled: false })
   changeDetection?: { enabled?: boolean; ignoreFields?: string[] }; // Relearn known alwaysRun pages and report changes (default: off)
   reportRuns?: boolean; // Send the end-of-run report: run id, timestamps, counts per label (default: true)
   learnUrlField?: string; // Accepted but not currently applied
@@ -405,7 +405,7 @@ FetchBrain.enhance(crawler, {
 For dynamic requests that must always run live and aren't worth remembering
 (search results, pagination), use `skipLabels` instead: where `alwaysRun`
 still recalls (and can learn), `skipLabels` bypasses FetchBrain entirely —
-no recall round-trip, no learn, no telemetry — so those requests run at
+no recall round-trip, no learn — so those requests run at
 native speed:
 
 ```typescript
@@ -571,7 +571,7 @@ Timeouts per call type:
 | Recall at enqueue (`preRecall`, bulk) | 3s per chunk of up to 100 requests |
 | Learn (batched, sent in the background) | 5s |
 | `ask()` | `askTimeout` option (default 60s), or `timeout` per call |
-| `stats()` and telemetry | `timeout` option, default 1.5s |
+| `stats()` | `timeout` option, default 1.5s |
 
 A FetchBrain outage costs you *optimization*, not your crawl: SDK calls
 degrade gracefully instead of throwing into it. The one deliberate
@@ -667,8 +667,8 @@ the fetch, so those pages can't skip it) or when `preRecall` is `false`. A page 
 through `context.pushData` or the SDK's `pushData` export (pages written
 straight to Crawlee's static `Dataset.pushData` are counted that way too), and
 retries count once per attempt. The report is sent with the same standard
-headers as every other call (see [What leaves your process](#what-leaves-your-process)). It is what powers the unhealthy-run warnings above. It is not
-[telemetry](#telemetry-opt-in) and is on by default; set `reportRuns: false` to
+headers as every other call (see [What leaves your process](#what-leaves-your-process)). It is what powers the unhealthy-run warnings above. It is on by
+default; set `reportRuns: false` to
 turn it off. It is bounded to a few seconds at the end of a run and can never
 fail your crawl.
 
@@ -677,7 +677,7 @@ You can browse what changed in the FetchBrain dashboard, or fetch it from
 
 ## What leaves your process
 
-Every API call (recall, learn, ask, stats, telemetry, run report) sends these headers:
+Every API call (recall, learn, ask, stats, run report) sends these headers:
 
 | Header | Value |
 | --- | --- |
@@ -717,85 +717,10 @@ Other headers (for example
 forwarded as-is — keep secrets out of them on requests FetchBrain handles,
 or route those requests through `skipLabels`, which sends nothing for them.
 
-`ask()` sends your question and options. Telemetry sends nothing unless you
-[opt in](#telemetry-opt-in). At the end of a run the SDK also sends a small
+`ask()` sends your question and options. At the end of a run the SDK also sends a small
 [run report](#run-report): run id, start/end timestamps, scraped/learned/recalled
 counts, requests skipped, late recalls and bypassed counts, per-label page counts, and a build id only with `refreshOnRebuild`
 (`reportRuns: false` turns it off).
-
-## Telemetry (opt-in)
-
-Telemetry is **off by default.** Nothing in this section is collected or
-sent unless you opt in:
-
-```typescript
-FetchBrain.enhance(crawler, {
-  apiKey: process.env.FETCHBRAIN_API_KEY,
-  telemetry: { enabled: true },
-});
-```
-
-**It's pseudonymous, not anonymous.** Entries are sent to the FetchBrain
-API with your API key and the [headers above](#what-leaves-your-process),
-so they're linked to your account. They're used to improve FetchBrain's
-recommendations (proxy recommendations, block detection, configuration
-tuning); aggregated statistics may inform recommendations for other users.
-
-**How long it's kept:** raw entries are deleted about 30 days after they're
-received (a daily cleanup), and all of your entries are deleted when you
-delete your account (a very large history may take the daily cleanup a few
-days to finish, never longer than the 30 days above).
-Per-domain aggregate counts (requests, successes, blocks and block rate for a
-hostname, with no URLs and no account link) are kept. Per-domain statistics
-are aggregated per domain, not per account: entries from every account that
-scraped a hostname add to the same counts, and they are not deleted with your
-account.
-
-**When it's collected:** one entry per request FetchBrain handles
-(`skipLabels` requests are excluded), after your handler finishes — or
-whenever the request fails inside the SDK's wrapper, including failures
-before your handler runs (e.g. [expired memory](#recall-at-enqueue-time-prerecall))
-and on known requests. Known requests that are skipped successfully produce
-no entry. A failure entry carries only the "always" fields (minus session),
-`retryCount`, timing, and `blocked: true` with a `blockType` if one matches.
-Entries are buffered in your process and sent in batches (every 50 entries,
-every 30 seconds, and when the crawl finishes); send failures are ignored and
-never affect your crawl.
-
-**What's sent:**
-
-| Field | Sent when | What it is |
-| --- | --- | --- |
-| `domain` | always | the URL's hostname, in plain text (e.g. `shop.example.com`) |
-| `urlHash` | always | first 16 hex characters of an **unsalted** SHA-256 of the full URL, including the query string. Anyone with a candidate URL can compute the same hash, so it identifies URLs that are guessable. |
-| `urlPattern` | always | the URL path with numeric segments, UUIDs and alphanumeric tokens of 20+ characters replaced by `*`; the query string is dropped. Everything else — slugs, usernames, words — is sent as-is (e.g. `/users/jane-doe/orders/*`). |
-| `timestamp` | always | when the entry was collected |
-| `crawlerType` | always | crawler class name, lowercased, without `Crawler` (e.g. `cheerio`) |
-| `requestLabel` | always | the request's Crawlee label, if set |
-| `sessionAge`, `sessionErrorScore` | on success, if the request has a Crawlee session | the session's usage count and error score |
-| `statusCode` | `sharePerformance`, on success | HTTP status |
-| `retryCount` | `sharePerformance` | Crawlee retry count |
-| `responseTimeMs`, `totalTimeMs` | `sharePerformance` | time in ms from when the SDK starts handling the request (including recall) until your handler finishes or the request fails |
-| `contentSize` | `sharePerformance`, on success | response body length, when the crawler exposes it |
-| `blocked`, `blockType` | `shareSitePatterns` | `blocked` is true for status 403, 429 or 5xx, or when the request failed inside the SDK wrapper for any reason; `blockType` is the status code (4xx/5xx) or a category matched in the error message (`captcha`, `timeout`, `blocked`, `429` for "rate limit") — the message itself isn't sent |
-| `proxyCountry`, `proxyType`, `proxySuccess` | `shareProxyInfo`, on success, if the request used a Crawlee proxy | the proxy's country code; `residential`, `mobile` or `datacenter`, guessed in your process from the proxy URL; and whether the status was below 400. The proxy URL, hostname, IP and credentials are not sent. |
-
-**Sub-flags** — each defaults to `true` once telemetry is enabled; set one
-to `false` to stop sending its fields. The "always" fields above are sent
-whenever telemetry is enabled.
-
-```typescript
-telemetry: {
-  enabled: true,            // default: false
-  sharePerformance: false,  // default: true
-  shareSitePatterns: true,  // default: true
-  shareProxyInfo: false,    // default: true
-}
-```
-
-**Never sent by telemetry:** the raw URL or query string, request or response
-bodies, your scraped requests' headers or cookies, error messages, or proxy
-URLs and IPs.
 
 ## Testing
 
@@ -856,8 +781,7 @@ Your requests (minus `Authorization`, `Cookie` and `Set-Cookie` headers),
 the data you choose to learn, your API key, and a small set of `X-FB-*`
 headers including platform identifiers (env vars ending in `_ID`, plus
 `NODE_ENV`/`REGION`/`CI`). The full list is in
-[What leaves your process](#what-leaves-your-process). If you opt into
-telemetry, the fields in [Telemetry](#telemetry-opt-in) too.
+[What leaves your process](#what-leaves-your-process).
 
 **What does learning cost?**
 Nothing. Learning is never billed — you pay only for known recalls.

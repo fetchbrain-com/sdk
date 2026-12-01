@@ -52,7 +52,6 @@ interface FetchBrainConfig {
   // Advanced
   batch?: Partial<BatchConfig>; // Request batching tuning
   circuitBreaker?: Partial<CircuitBreakerConfig>; // Graceful-degradation tuning
-  telemetry?: TelemetryConfig; // Opt-in, pseudonymous telemetry
 }
 ```
 
@@ -133,14 +132,6 @@ interface FetchBrainConfig {
 <ParamField body="circuitBreaker" type="object">
   Circuit-breaker tuning. See
   [Graceful Degradation](/docs/advanced/graceful-degradation).
-</ParamField>
-
-<ParamField body="telemetry" type="object">
-  Opt-in telemetry (`{ enabled: true }`), off by default. Pseudonymous, not
-  anonymous: it's sent with your API key and includes the hostname in plain
-  text. See [Telemetry](/docs/advanced/telemetry) and the SDK README's
-  [Telemetry section](https://github.com/fetchbrain-com/sdk#telemetry-opt-in),
-  the disclosure of record.
 </ParamField>
 
 ## Supported Crawlers

@@ -8,9 +8,6 @@ import type {
   RecallResult,
   AskResponse,
   Logger,
-  TelemetryData,
-  TelemetryRequest,
-  TelemetryResponse,
   RawRequest,
   BatchConfig,
   LearnedData,
@@ -126,6 +123,19 @@ class ApiError extends Error {
   }
 }
 
+/** 4xx replies that mean this exact batch can never be accepted; any other 4xx is retried. */
+const TERMINAL_ANALYTICS_STATUSES = new Set([400, 413, 415, 422]);
+/** Pause after an analytics 429 without a usable Retry-After (the API rate window is 10 s). */
+const ANALYTICS_RATE_LIMIT_PAUSE_SEC = 10;
+
+/** A 2xx whose body is not what our API sends (e.g. a proxy's HTML page). */
+class BadReplyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BadReplyError";
+  }
+}
+
 /** `Retry-After` as seconds: delta-seconds or an HTTP-date (RFC 9110). */
 export function parseRetryAfter(header: string | null): number | undefined {
   if (!header) return undefined;
@@ -179,12 +189,12 @@ export class FetchBrainClient {
   private config: Required<
     Omit<
       FetchBrainConfig,
-      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection"
+      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection" | "analytics"
     >
   > &
     Pick<
       FetchBrainConfig,
-      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection"
+      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection" | "analytics"
     >;
   private circuitBreaker: CircuitBreaker;
   /**
@@ -192,6 +202,8 @@ export class FetchBrainClient {
    * and an open recall breaker must not block ask.
    */
   private askCircuitBreaker: CircuitBreaker;
+  /** Analytics has its own breaker: an analytics-only outage must not degrade recall/learn. */
+  private analyticsCircuitBreaker: CircuitBreaker;
   private batcher: RequestBatcher;
   private learnBatcher: LearnBatcher;
   private logger: Logger;
@@ -212,10 +224,17 @@ export class FetchBrainClient {
   private warnedOversizeLearn = false;
   /** Warn about the learn cap once per pause, independent of the pause state. */
   private learnCapWarnedUntil = 0;
+  /**
+   * The monthly recall limit answered HARD_CAP_EXCEEDED. Recall (handler-time and
+   * enqueue-time bulk) stops for the rest of the run. Per client instance; reset by
+   * beginRun() so each new run() tries once more (a plan can reset between runs).
+   */
+  private recallCapped = false;
+  private quotaListener: ((cap: "recall" | "learn") => void) | undefined;
   /** Valid, normalized scraper name (option, else env var); undefined = default memory. */
   private scraperName: string | undefined;
   /** Change counts, accumulated once per learn HTTP batch (never per learn() promise). */
-  private changeStats: ChangeStats = { changed: 0, unchanged: 0, firstSeen: 0, drift: [] };
+  private changeStats: ChangeStats = { changed: 0, unchanged: 0, firstSeen: 0, drift: [], known: 0 };
 
   constructor(config: FetchBrainConfig) {
     this.logger = createLogger(config.debug ? "debug" : "info", true);
@@ -223,6 +242,7 @@ export class FetchBrainClient {
       apiKey: config.apiKey,
       baseUrl: config.baseUrl || DEFAULT_BASE_URL,
       memory: config.memory || "recent",
+      recall: config.recall ?? true,
       learning: config.learning ?? true,
       alwaysRun: config.alwaysRun ?? false,
       refreshOnRebuild: config.refreshOnRebuild ?? false,
@@ -231,7 +251,6 @@ export class FetchBrainClient {
       debug: config.debug || false,
       extractForLearning: config.extractForLearning,
       learnUrlField: config.learnUrlField,
-      telemetry: config.telemetry ?? { enabled: false }, // opt-in
       batch: config.batch,
       circuitBreaker: config.circuitBreaker,
       skipLabels: config.skipLabels, // enhance-only; stored so getConfig() round-trips
@@ -240,6 +259,7 @@ export class FetchBrainClient {
       logUrl: config.logUrl, // enhance-only; stored so getConfig() round-trips
       scraper: config.scraper,
       changeDetection: config.changeDetection,
+      analytics: config.analytics, // enhance-only; stored so getConfig() round-trips
       reportRuns: config.reportRuns ?? true,
     };
 
@@ -263,6 +283,11 @@ export class FetchBrainClient {
       this.logger,
       "Ask",
     );
+    this.analyticsCircuitBreaker = new CircuitBreaker(
+      this.config.circuitBreaker,
+      this.logger,
+      "Analytics",
+    );
 
     // Each batcher's maxSize is clamped to its endpoint's per-request cap — an
     // oversized flush 400s (recall degrades to fallback, learn is swallowed), so a
@@ -282,11 +307,55 @@ export class FetchBrainClient {
 
   /** True when recalls must not reach the API right now (crawl continues without). */
   private recallBlocked(): boolean {
-    return this.isKeyRejected() || this.circuitBreaker.isOpen();
+    return this.recallCapped || this.isKeyRejected() || this.circuitBreaker.isOpen();
+  }
+
+  /** Where the account stands against its limits: recall cap wins over learn cap. */
+  quotaState(): "ok" | "recall_cap" | "learn_cap" {
+    if (this.recallCapped) return "recall_cap";
+    if (Date.now() < this.learnCapWarnedUntil) return "learn_cap";
+    return "ok";
+  }
+
+  /**
+   * Start of a run(): the recall limit is retried once (plans can reset between
+   * runs); if the API still answers HARD_CAP_EXCEEDED, recall stops again for
+   * that run. The learn cap is month-bound and keeps its own pause.
+   */
+  beginRun(): void {
+    this.recallCapped = false;
+  }
+
+  /** Called (never throws into the caller) when a limit is first seen. Pass undefined to clear. */
+  onQuotaReached(listener: ((cap: "recall" | "learn") => void) | undefined): void {
+    this.quotaListener = listener;
+  }
+
+  private notifyQuota(cap: "recall" | "learn"): void {
+    try {
+      this.quotaListener?.(cap);
+    } catch (err) {
+      this.logger.debug("Quota listener failed:", err);
+    }
   }
 
   private isKeyRejected(): boolean {
     return Date.now() < this.keyRejectedUntil;
+  }
+
+  /** A 403 HARD_CAP_EXCEEDED on recall: warn once, pause recall for the run, tell the listener. */
+  private noteRecallCap(error: unknown): void {
+    if (
+      !(error instanceof ApiError) ||
+      error.status !== 403 ||
+      (error.code !== "HARD_CAP_EXCEEDED" && error.serverError !== "HARD_CAP_EXCEEDED") ||
+      this.recallCapped
+    ) {
+      return;
+    }
+    this.recallCapped = true;
+    this.logger.warn("Monthly recall limit reached — recall is paused until your plan resets; pages are fetched normally.");
+    this.notifyQuota("recall");
   }
 
   /**
@@ -534,8 +603,10 @@ export class FetchBrainClient {
 
       return results;
     } catch (error) {
-      if (!isOutage(error)) this.noteRefusal(error);
-      else if (outcome) outcome.outage = true;
+      if (!isOutage(error)) {
+        this.noteRefusal(error);
+        this.noteRecallCap(error);
+      } else if (outcome) outcome.outage = true;
       else this.circuitBreaker.recordFailure();
       throw error;
     }
@@ -561,6 +632,11 @@ export class FetchBrainClient {
 
     const ignore = this.config.changeDetection?.ignoreFields;
     if (ignore && ignore.length > 0) request.ignore = ignore;
+
+    if (this.config.recall === false) {
+      request.observe = true;
+      request.memory = this.config.memory;
+    }
 
     const platformBuildId = getPlatformBuildId();
     if (this.config.refreshOnRebuild && platformBuildId) {
@@ -589,6 +665,7 @@ export class FetchBrainClient {
           const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
           // Always extend (a shorter 429 pause may already be active).
           this.learnPausedUntil = Math.max(this.learnPausedUntil, monthStart);
+          this.notifyQuota("learn");
           if (this.learnCapWarnedUntil < monthStart) {
             this.learnCapWarnedUntil = monthStart;
             this.logger.warn(
@@ -638,6 +715,7 @@ export class FetchBrainClient {
     stats.changed += num(response.changed);
     stats.unchanged += num(response.unchanged);
     stats.firstSeen += num(response.firstSeen);
+    stats.known = (stats.known ?? 0) + num(response.known);
     const drift = Array.isArray(response.drift) ? response.drift : [];
     for (const item of drift) {
       if (
@@ -672,7 +750,8 @@ export class FetchBrainClient {
    * failure or timeout it returns no flags.
    */
   async reportRun(report: RunReport, timeoutMs = REPORT_RUN_TIMEOUT): Promise<RunFlag[]> {
-    if (this.config.reportRuns === false || this.recallBlocked()) return [];
+    // Not recallBlocked(): the report is how a capped run reaches the dashboard.
+    if (this.config.reportRuns === false || this.isKeyRejected() || this.circuitBreaker.isOpen()) return [];
     try {
       const response = await this.makeRequest<{ flags?: RunFlag[] }>(
         "/v1/runs",
@@ -689,16 +768,123 @@ export class FetchBrainClient {
   }
 
   /**
+   * Ship one gzipped analytics batch. Never throws. null = retry later (outage,
+   * breaker open, key rejected, other 4xx, 429 without Retry-After, bad 2xx body);
+   * `{ drop: true }` = the server permanently refused this batch (400/413/415/422),
+   * so discard it.
+   */
+  async postAnalyticsEvents(
+    body: Uint8Array,
+    _runId: string, // identity travels in the gzipped body, not a header
+    signal?: AbortSignal,
+  ): Promise<{ sampleRate?: number; pauseUntil?: number; drop?: boolean; retry?: boolean } | null> {
+    if (this.isKeyRejected() || this.analyticsCircuitBreaker.isOpen()) return null;
+    try {
+      const response = await this.makeRequest<{ sampleRate?: unknown; pauseUntil?: unknown } | null>(
+        "/v1/analytics/events",
+        {
+          method: "POST",
+          body: body as unknown as RequestInit["body"],
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Encoding": "gzip",
+          },
+        },
+        DEFAULT_LEARN_TIMEOUT,
+        { signal, lenientBody: true },
+      );
+      this.analyticsCircuitBreaker.recordSuccess();
+      const out: { sampleRate?: number; pauseUntil?: number } = {};
+      if (response && typeof response.sampleRate === "number") out.sampleRate = response.sampleRate;
+      if (response && typeof response.pauseUntil === "number") out.pauseUntil = response.pauseUntil;
+      return out;
+    } catch (error) {
+      this.noteRefusal(error);
+      if (signal?.aborted) {
+        return null; // cancelled by the queue, not an API failure
+      } else if (error instanceof BadReplyError) {
+        this.analyticsCircuitBreaker.recordFailure(); // analytics breaker only, never recall/learn
+        this.logger.debug("Analytics reply was not JSON:", error);
+        return null; // retried (bounded by the queue)
+      } else if (isOutage(error)) {
+        this.analyticsCircuitBreaker.recordFailure();
+      } else if (error instanceof ApiError) {
+        if (error.status === 429) {
+          // Rate limited: the queue keeps the batch and resends it after the pause.
+          const hinted = error.retryAfterSec;
+          const waitSec =
+            typeof hinted === "number" && Number.isFinite(hinted) && hinted > 0
+              ? Math.min(Math.max(hinted, 1), 3600)
+              : ANALYTICS_RATE_LIMIT_PAUSE_SEC;
+          return { pauseUntil: Date.now() + waitSec * 1000, retry: true };
+        } else if (TERMINAL_ANALYTICS_STATUSES.has(error.status)) {
+          this.logger.debug("Analytics batch refused:", error);
+          return { drop: true };
+        }
+      }
+      this.logger.debug("Analytics events post failed:", error);
+      return null;
+    }
+  }
+
+  /** The resolved scraper name (valid option, else env var); undefined = default memory. */
+  getScraperName(): string | undefined {
+    return this.scraperName;
+  }
+
+  /** Fetch the analytics config for this key. Never throws: failure returns null. */
+  async getAnalyticsConfig(): Promise<{
+    salt: string;
+    sampleRate: number;
+    pauseUntil?: number;
+    enabled: boolean;
+  } | null> {
+    if ((this.isKeyRejected() || this.analyticsCircuitBreaker.isOpen())) return null;
+    try {
+      const r = await this.makeRequest<{
+        salt?: unknown;
+        sampleRate?: unknown;
+        pauseUntil?: unknown;
+        enabled?: unknown;
+      }>("/v1/analytics/config", { method: "GET" });
+      this.analyticsCircuitBreaker.recordSuccess();
+      if (!r || typeof r.enabled !== "boolean") return null;
+      // `enabled` decides first: a disabled reply is honoured whether or not it carries a salt.
+      // An enabled reply without a salt still returns (salt ""), so the caller omits `client`.
+      const salt = typeof r.salt === "string" ? r.salt : "";
+      if (!r.enabled) return { enabled: false, salt, sampleRate: 1 };
+      return {
+        salt,
+        sampleRate: typeof r.sampleRate === "number" ? r.sampleRate : 1,
+        ...(typeof r.pauseUntil === "number" ? { pauseUntil: r.pauseUntil } : {}),
+        enabled: true,
+      };
+    } catch (error) {
+      this.noteRefusal(error);
+      if (isOutage(error)) this.analyticsCircuitBreaker.recordFailure();
+      this.logger.debug("Analytics config fetch failed:", error);
+      return null;
+    }
+  }
+
+  /**
    * Make an HTTP request to the API
    */
   private async makeRequest<T>(
     path: string,
     options: RequestInit,
     timeout?: number,
+    extra?: { signal?: AbortSignal; lenientBody?: boolean },
   ): Promise<T> {
     const url = `${this.config.baseUrl}${path}`;
 
     const controller = new AbortController();
+    const external = extra?.signal;
+    const onExternalAbort = () => controller.abort();
+    if (external) {
+      if (external.aborted) controller.abort();
+      else external.addEventListener("abort", onExternalAbort, { once: true });
+    }
     const timeoutId = setTimeout(
       () => controller.abort(),
       timeout ?? this.config.timeout,
@@ -784,9 +970,26 @@ export class FetchBrainClient {
         );
       }
 
+      if (extra?.lenientBody) {
+        // Success is an empty body or a JSON object; anything else (HTML from a
+        // proxy, an array, a primitive) is not our API answering, so it is a failure.
+        const text = await readBody(response, (r) => r.text());
+        if (response.status === 204 || text.length === 0) return {} as T;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          throw new BadReplyError("Unexpected non-JSON reply");
+        }
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new BadReplyError("Unexpected reply shape");
+        }
+        return parsed as T;
+      }
       return (await readBody(response, (r) => r.json())) as T;
     } finally {
       clearTimeout(timeoutId);
+      external?.removeEventListener("abort", onExternalAbort);
     }
   }
 
@@ -833,38 +1036,5 @@ export class FetchBrainClient {
 
   async flushLearnBatch(): Promise<void> {
     await this.learnBatcher.forceFlush();
-  }
-
-  /**
-   * Send telemetry data to the API
-   * This is fire-and-forget - failures are silently ignored
-   */
-  async sendTelemetry(entries: TelemetryData[]): Promise<void> {
-    if (!this.config.telemetry?.enabled || entries.length === 0) {
-      return;
-    }
-
-    try {
-      await this.makeRequest<TelemetryResponse>("/v1/telemetry", {
-        method: "POST",
-        body: JSON.stringify({ entries } satisfies TelemetryRequest),
-      });
-    } catch {
-      // Telemetry failures are silent - don't affect scraper
-    }
-  }
-
-  /**
-   * Check if telemetry is enabled
-   */
-  isTelemetryEnabled(): boolean {
-    return this.config.telemetry?.enabled ?? false;
-  }
-
-  /**
-   * Get telemetry config
-   */
-  getTelemetryConfig() {
-    return this.config.telemetry;
   }
 }
