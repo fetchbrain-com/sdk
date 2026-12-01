@@ -93,6 +93,35 @@ describe('AnalyticsQueue', () => {
     expect(q.size).toBeLessThanOrEqual(10_000);
   });
 
+  it('while sends fail, the ring holds only outageCapacity events; after a success, the full capacity again', async () => {
+    let fail = true;
+    const send = vi.fn(async () => (fail ? null : {}));
+    const q = new AnalyticsQueue(send, { compress, capacity: 1_000, outageCapacity: 100, maxBatch: 10, maxBatchAttempts: 1_000 });
+    q.start();
+    q.push(ev(0));
+    await settle(30_000); // first send fails: the queue is now in an outage
+    expect(send).toHaveBeenCalled();
+    for (let i = 1; i <= 500; i++) q.push(ev(i));
+    expect(q.size).toBe(100);
+    const droppedInOutage = q.dropped;
+    expect(droppedInOutage).toBe(401);
+    fail = false;
+    await settle(120_000); // backoff elapses, sends succeed, the ring drains
+    expect(q.size).toBe(0);
+    const before = q.dropped;
+    await q.stop();
+    for (let i = 0; i < 500; i++) q.push(ev(i)); // stopped: nothing sends, nothing drops below capacity
+    expect(q.size).toBe(500);
+    expect(q.dropped).toBe(before);
+  });
+
+  it('outageCapacity never exceeds capacity', () => {
+    const q = new AnalyticsQueue(async () => null, { compress, capacity: 50, outageCapacity: 1_000 });
+    (q as unknown as { failures: number }).failures = 1;
+    for (let i = 0; i < 60; i++) q.push(ev(i));
+    expect(q.size).toBe(50);
+  });
+
   it('failed sends back off instead of looping', async () => {
     const send = vi.fn(async () => { throw new Error('down'); });
     const q = new AnalyticsQueue(send as never, { compress });
