@@ -80,7 +80,7 @@ afterEach(() => {
 });
 
 const warnCount = () =>
-  [...warnSpy.mock.calls].filter((c: unknown[]) => c.join(" ").includes("Monthly recall limit reached")).length;
+  [...warnSpy.mock.calls].filter((c: unknown[]) => c.join(" ").includes(WARN)).length;
 const reqs = (n: number, label = "DETAIL") =>
   Array.from({ length: n }, (_, i) => ({ url: `${serverUrl}/item/${i}`, label }));
 
