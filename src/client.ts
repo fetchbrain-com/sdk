@@ -7,6 +7,7 @@ import type {
   StatsResponse,
   RecallResult,
   AskResponse,
+  AskOptions,
   Logger,
   RawRequest,
   BatchConfig,
@@ -503,7 +504,7 @@ export class FetchBrainClient {
    */
   async ask(
     question: string,
-    opts?: { answer?: boolean; limit?: number; model?: string; timeout?: number },
+    opts?: AskOptions,
   ): Promise<AskResponse> {
     if (this.isKeyRejected() || this.askCircuitBreaker.isOpen()) {
       return { sources: [], status: "unavailable" };
@@ -515,15 +516,21 @@ export class FetchBrainClient {
       limit?: number;
       build?: string;
       model?: string;
+      memory?: AskOptions["memory"];
+      versions?: AskOptions["versions"];
     } = {
       query: question,
       answer: opts?.answer,
       limit: opts?.limit,
       model: opts?.model,
+      memory: opts?.memory,
+      versions: opts?.versions,
     };
 
     const platformBuildId = getPlatformBuildId();
-    if (this.config.refreshOnRebuild && platformBuildId) {
+    if (opts?.build !== undefined) {
+      askBody.build = opts.build;
+    } else if (this.config.refreshOnRebuild && platformBuildId) {
       askBody.build = platformBuildId;
     }
 

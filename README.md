@@ -459,6 +459,30 @@ its own models. If your provider fails, you get the `sources` without an
 `BYOK_PROVIDER_FAILED`. The ask still costs 1 credit. Your question and the
 matching sources are sent to your provider under your agreement with them.
 
+### Choose what Ask reads
+
+Each source says how old it is: `version` (1, then +1 each time the page
+changed) and `learnedAt` (when it was last learned). Three options narrow
+what an ask reads; leave them out to use the scraper's Ask settings from the
+dashboard:
+
+```typescript
+const res = await client.ask("what changed on the blue widget?", {
+  answer: true,
+  memory: "recent",  // skip pages last learned over 24h ago ("any" = no limit)
+  build: "latest",   // each scraper's newest build only ("all" = every build, or an exact build id)
+  versions: "all",   // also read past versions of pages that changed
+});
+console.log(res.skippedOld); // sources left out by memory or build
+for (const s of res.sources) console.log(s.version, s.learnedAt, s.pastVersion ?? false);
+```
+
+Past versions are off by default. Turn them on for a key in the dashboard
+(API keys, paid plans); from then on, when a page's content changes, its
+earlier version is kept for 30 days. `versions: "all"` reads them with one
+more query, so an answer can use one more Ask credit. On a key without past
+versions, `versions: "all"` comes back `status: "rejected"`.
+
 An answer can take tens of seconds, so `ask()` waits up to 60s by default.
 Change that for every call with the `askTimeout` option, or for one call
 with `timeout` (ms), which wins over `askTimeout`. Both accept 1 to 2147483647 ms

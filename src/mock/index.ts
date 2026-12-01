@@ -9,6 +9,7 @@ import type {
   LearnResponse,
   StatsResponse,
   AskResponse,
+  AskOptions,
   FetchBrainConfig,
   RawRequest,
 } from "../types";
@@ -151,7 +152,8 @@ export class MockFetchBrain {
    */
   async ask(
     query: string,
-    opts?: { answer?: boolean; limit?: number; model?: string; timeout?: number },
+    // memory / build / versions are accepted and ignored: the mock keeps one version per page.
+    opts?: AskOptions,
   ): Promise<AskResponse> {
     const cap = Math.min(Math.max(1, opts?.limit ?? 10), 20);
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);

@@ -56,6 +56,8 @@ export type {
   RecalledEvent,
   LogUrlRequest,
   AskResponse,
+  AskOptions,
+  AskSource,
   CircuitState,
   CircuitBreakerConfig,
   BatchConfig,
