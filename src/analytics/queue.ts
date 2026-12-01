@@ -8,6 +8,12 @@ export interface QueueOptions {
   maxBatch?: number;
   flushMs?: number;
   capacity?: number;
+  /**
+   * Events kept while the API is failing (default 2,500, ~0.7 MB): the oldest beyond this are
+   * dropped, counted. Back to `capacity` after the next successful send. Run totals are exact
+   * counters, not events, so an outage only thins the per-request detail.
+   */
+  outageCapacity?: number;
   finalFlushTimeoutMs?: number;
   /** Builds the serialized payload from a batch and its flush seq. Default: the bare array. */
   wrap?: (events: AnalyticsEvent[], seq: number) => unknown;
@@ -98,6 +104,7 @@ export class AnalyticsQueue {
   private readonly maxBatch: number;
   private readonly flushMs: number;
   private readonly capacity: number;
+  private readonly outageCapacity: number;
   private readonly finalFlushTimeoutMs: number;
   private readonly wrap: (events: AnalyticsEvent[], seq: number) => unknown;
   private readonly compress: (json: string) => Promise<Uint8Array>;
@@ -138,6 +145,7 @@ export class AnalyticsQueue {
     this.maxBatch = opts.maxBatch ?? 250;
     this.flushMs = opts.flushMs ?? 30_000;
     this.capacity = opts.capacity ?? 10_000;
+    this.outageCapacity = Math.min(opts.outageCapacity ?? 2_500, this.capacity);
     // 1.8 s, not 2 s: the run-end budget is ≤2 s extra, and a timer set at the budget
     // overshoots it by its own jitter.
     this.finalFlushTimeoutMs = opts.finalFlushTimeoutMs ?? 1_800;
@@ -165,7 +173,9 @@ export class AnalyticsQueue {
   }
 
   push(e: AnalyticsEvent): void {
-    if (this.endIdx - this.startIdx >= this.capacity) {
+    // While sends are failing, hold fewer events: an outage must not grow memory to the full ring.
+    const cap = this.failures > 0 ? this.outageCapacity : this.capacity;
+    while (this.endIdx - this.startIdx >= cap) {
       this.ring[this.startIdx % this.capacity] = undefined;
       this.startIdx++;
       this.dropped++;
