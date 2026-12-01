@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-01
+
+### Added
+- `ask()` options `memory`, `build` and `versions` (new `AskOptions` type):
+  - `memory`: skip sources last learned before a depth; `"any"` = no limit, even over a
+    scraper's stored Ask settings.
+  - `build`: `"latest"` (each scraper's newest build), `"all"`, or an exact build id. An
+    explicit value wins over the `refreshOnRebuild` platform build.
+  - `versions: "all"` also reads past versions of pages that changed (keys with past
+    versions turned on, paid plans; one more query, so an answer can use one more credit).
+- Ask sources (new `AskSource` type) carry `version`, `learnedAt` and `pastVersion`; the
+  response carries `skippedOld`.
+
 ### Fixed
 - Request labels that start with `~` or spaces reach recall, learn, the run report and your
   callbacks exactly as given again. 0.12.0 stripped those leading characters.
