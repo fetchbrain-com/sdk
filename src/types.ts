@@ -344,8 +344,52 @@ export interface RecallResult {
 }
 
 /** Response from a natural-language ask, answered from everything the account has learned */
+/** One source an ask was answered from. */
+export interface AskSource {
+  score: number;
+  url?: string;
+  data: unknown;
+  /** The page's version in memory (1, then +1 each time its content changed). */
+  version?: number;
+  /** ISO time the page was last learned (a past version: when that version was learned). */
+  learnedAt?: string;
+  /** Set on a past version of a changed page (asks with `versions: "all"`). */
+  pastVersion?: true;
+}
+
+/** Options for one ask() call. */
+export interface AskOptions {
+  /** Also write an answer from the sources (default: sources only). */
+  answer?: boolean;
+  /** Most sources to return (the API caps it). */
+  limit?: number;
+  /** Generation model slug for answer mode, or "byok" for your linked model. */
+  model?: string;
+  /** Timeout in ms (1-2147483647) for this call; overrides `askTimeout`. */
+  timeout?: number;
+  /**
+   * Skip sources last learned longer ago than this depth; "any" = no limit,
+   * even over the scraper's stored Ask default.
+   */
+  memory?: MemoryDepth | "any";
+  /**
+   * "latest" = each scraper's newest build only; "all" = every build, even
+   * over a stored default; or an exact build id. Wins over the
+   * `refreshOnRebuild` platform build.
+   */
+  build?: string;
+  /**
+   * "all" also searches past versions of pages that changed (kept 30 days;
+   * keys with past versions turned on, paid plans; one more query, so an
+   * answer can use one more Ask credit). "latest" = current pages only.
+   */
+  versions?: "latest" | "all";
+}
+
 export interface AskResponse {
-  sources: { score: number; url?: string; data: unknown }[];
+  sources: AskSource[];
+  /** Sources left out by `memory` or `build: "latest"` (present when either applied). */
+  skippedOld?: number;
   answer?: string;
   /**
    * "ok" — answered; "rejected" — the API refused this request (bad input,
