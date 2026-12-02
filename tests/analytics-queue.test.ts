@@ -115,6 +115,28 @@ describe('AnalyticsQueue', () => {
     expect(q.dropped).toBe(before);
   });
 
+  it('a send unanswered for 1 s caps the ring at outageCapacity before it fails', async () => {
+    const send = vi.fn(() => new Promise<null>(() => {})); // hangs: no failure is ever recorded
+    const q = new AnalyticsQueue(send, { compress, capacity: 1_000, outageCapacity: 100, maxBatch: 10 });
+    q.start();
+    for (let i = 0; i < 10; i++) q.push(ev(i)); // a full batch: the send starts
+    await settle(0);
+    expect(send).toHaveBeenCalledTimes(1);
+    for (let i = 10; i < 200; i++) q.push(ev(i));
+    expect(q.size).toBe(200); // under 1 s: the full capacity still applies
+    await settle(1_000);
+    q.push(ev(200));
+    expect(q.size).toBe(100);
+    expect(q.dropped).toBe(101);
+  });
+
+  it('defaults to an outage capacity of 1,000 events', () => {
+    const q = new AnalyticsQueue(async () => null, { compress });
+    (q as unknown as { failures: number }).failures = 1;
+    for (let i = 0; i < 1_500; i++) q.push(ev(i));
+    expect(q.size).toBe(1_000);
+  });
+
   it('outageCapacity never exceeds capacity', () => {
     const q = new AnalyticsQueue(async () => null, { compress, capacity: 50, outageCapacity: 1_000 });
     (q as unknown as { failures: number }).failures = 1;
