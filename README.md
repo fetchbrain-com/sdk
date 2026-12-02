@@ -452,6 +452,19 @@ console.log(res.fallback); // "busy" | "unavailable" when the default answered i
 If the model you picked is busy or unavailable, the default model answers
 instead and `fallback` says why; you're charged the default's credits.
 
+With `answer: "auto"`, Ask writes an answer only when the question needs one.
+A lookup ("price of the blue widget") gets the matching `sources` for 1 credit;
+a question that needs a summary, comparison or explanation gets an `answer`.
+`mode` says which you got (`"sources"` or `"answer"`). If Ask can't tell, it
+answers. The credit limit check counts an auto ask as an answer, and a
+`model` your plan doesn't include is refused even when the sources would
+have been enough.
+
+```ts
+const res = await client.ask("price of the blue widget", { answer: "auto" });
+console.log(res.mode);    // "sources" | "answer"
+```
+
 With `model: "byok"` (your own linked model), FetchBrain never answers with
 its own models. If your provider fails, you get the `sources` without an
 `answer`, `fallback: "provider_error"`, and a `code`: `BYOK_KEY_INVALID`

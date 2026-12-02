@@ -183,6 +183,7 @@ export class MockFetchBrain {
       sources,
       status: "ok",
       answer,
+      ...(opts.answer === "auto" ? { mode: "answer" as const } : {}),
       model: opts?.model ?? "gemma-4-26b",
     };
   }
