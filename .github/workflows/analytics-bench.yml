@@ -12,6 +12,7 @@ on:
       - "src/analytics/**"
       - "src/enhance.ts"
       - "bench/**"
+      - ".github/workflows/analytics-bench.yml"
   schedule:
     - cron: "17 3 * * *" # nightly, 03:17 UTC
   workflow_dispatch:
@@ -25,10 +26,15 @@ jobs:
   bench:
     name: Analytics performance gate
     runs-on: ubuntu-latest
-    # 22 CheerioCrawler crawls of 50,000 requests (~1 min each): ~20 min locally,
-    # expect 25-35 min on a runner; up to ~65 min with the browser arm.
-    timeout-minutes: 90
+    # 38 CheerioCrawler crawls of 50,000 requests (~70 s each on a runner): ~45 min;
+    # up to ~75 min with the browser arm.
+    timeout-minutes: 120
     env:
+      # More crawls per arm than the local default (5 / 3). Identical runner crawls vary
+      # by up to ~10% in speed and ~10 MB in live memory, so with 5 / 3 the medians moved
+      # across the -2% and +5 MB budgets from run to run. The budgets are unchanged.
+      BENCH_REPS: "9"
+      BENCH_CHAOS_REPS: "5"
       # The PlaywrightCrawler arm runs at ~25 req/s (Crawlee + Playwright, with or
       # without FetchBrain), ~3.2 min per 5,000-request crawl. It runs locally with
       # `npm run bench:analytics`, or here on a manual dispatch with browser: true.
