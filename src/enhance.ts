@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "async_hooks";
 import { randomUUID } from "crypto";
-import type { DriftItem, FetchBrainConfig, RunReport, LearnedData, Logger, RawRequest, RecallResult } from "./types";
+import type { DriftItem, FetchBrainConfig, RunReport, RunStatus, LearnedData, Logger, RawRequest, RecallResult } from "./types";
 import {
   FetchBrainClient,
   setScrapeContext,
@@ -1509,10 +1509,13 @@ export class FetchBrain {
             logger.debug(`Analytics off for this run: ${analyticsErr}`);
           }
         }
-        try {
-          const result = await originalRun(...args);
-          return result;
-        } finally {
+        // The run's end, at most once: the analytics flush, learn flush, summary and run
+        // report. Called from the finally below and from Crawlee's aborting/migrating
+        // events, which arrive before an Apify abort or migration kills the process (so
+        // that finally never runs). The first caller's status wins. Never rejects.
+        let finishing: Promise<void> | undefined;
+        const finishRun = (status: RunStatus): Promise<void> =>
+          (finishing ??= (async () => {
           // Final analytics flush: bounded (1.2 s), never throws into the run.
           let analyticsStop: Promise<void> | undefined;
           if (analyticsQueue) {
@@ -1621,6 +1624,7 @@ export class FetchBrain {
                 const labels = Object.fromEntries(labelStats);
                 const flags = await client.reportRun({
                   runId,
+                  status,
                   build: config.refreshOnRebuild ? getPlatformBuildId() : undefined,
                   startedAt: runStartedAt,
                   endedAt: new Date().toISOString(),
@@ -1659,6 +1663,43 @@ export class FetchBrain {
           } finally {
             await analyticsStop;
           }
+          })().catch((endErr: unknown) => {
+            logger.debug(`Run end step skipped: ${endErr}`);
+          }));
+
+        // Crawlee's event manager emits these on an Apify abort or migration. No process
+        // signal listeners here: adding one would change Node's default exit on SIGTERM.
+        const events = crawlerAny.events as
+          | { on?: (e: string, fn: () => void) => unknown; off?: (e: string, fn: () => void) => unknown }
+          | undefined;
+        const onAborting = () => void finishRun("aborted");
+        const onMigrating = () => void finishRun("migrated");
+        try {
+          events?.on?.("aborting", onAborting);
+          events?.on?.("migrating", onMigrating);
+        } catch (listenErr) {
+          logger.debug(`Run end listeners skipped: ${listenErr}`);
+        }
+        let status: RunStatus = "succeeded";
+        try {
+          const result = await originalRun(...args);
+          return result;
+        } catch (runErr) {
+          status = "failed";
+          try {
+            collector?.error(analyticsLabel(undefined), runErr);
+          } catch (analyticsErr) {
+            logger.debug(`Analytics skipped: ${analyticsErr}`);
+          }
+          throw runErr;
+        } finally {
+          try {
+            events?.off?.("aborting", onAborting);
+            events?.off?.("migrating", onMigrating);
+          } catch (listenErr) {
+            logger.debug(`Run end listeners skipped: ${listenErr}`);
+          }
+          await finishRun(status);
         }
       };
     }
