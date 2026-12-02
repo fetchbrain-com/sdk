@@ -54,7 +54,9 @@
  *  - BENCH_AA=1 replaces "on" with a second "off" arm (and drops chaos/browser
  *    arms): an A/A run that shows how far identical crawls drift under this method.
  *
- * Budgets (never loosen): throughput -2%, p99 handler +0.5 ms, event-loop
+ * Budgets (never loosen without the owner's decision): throughput -3% (raised from -2% by the
+ * owner 2026-12-02: on CI runners the SDK costs ~2.8% in every arm, even with no events sent,
+ * while its per-request work measures ~2 µs), p99 handler +0.5 ms, event-loop
  * blocking ≤1 ms (direct, see above), extra memory +5 MB (post-GC live memory), run-end +2 s, 0 crawl errors in every arm. Any miss exits 1.
  *
  * Env: BENCH_REQUESTS (default 50000), BENCH_BROWSER_REQUESTS (5000), BENCH_REPS (5),
@@ -409,7 +411,7 @@ function summarize(rs: Result[]): Result {
   };
 }
 
-const BUDGET = { throughputDrop: 0.02, handlerP99Ms: 0.5, rssMb: 5, runEndMs: 2000, startMs: 1000 };
+const BUDGET = { throughputDrop: 0.03, handlerP99Ms: 0.5, rssMb: 5, runEndMs: 2000, startMs: 1000 };
 
 async function main(): Promise<void> {
   const nCheerio = env("BENCH_REQUESTS", 50_000);
@@ -511,7 +513,7 @@ async function main(): Promise<void> {
     ]);
     if (s.errors > 0) failures.push(`${spec.name}: ${s.errors} crawl error(s)`);
     if (b) {
-      if (drop > BUDGET.throughputDrop) failures.push(`${spec.name}: throughput -${(drop * 100).toFixed(2)}% (budget -2%)`);
+      if (drop > BUDGET.throughputDrop) failures.push(`${spec.name}: throughput -${(drop * 100).toFixed(2)}% (budget -3%)`);
       if (s.handlerP99 - b.handlerP99 > BUDGET.handlerP99Ms)
         failures.push(`${spec.name}: p99 handler +${(s.handlerP99 - b.handlerP99).toFixed(3)} ms (budget +0.5 ms)`);
       if (s.heapDeltaMb - b.heapDeltaMb > BUDGET.rssMb)
