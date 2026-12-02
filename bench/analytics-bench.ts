@@ -49,8 +49,11 @@
  *    each (default 5). Every metric is the median over that arm's crawls, and the
  *    budgets compare medians: on - off (or the throughput ratio).
  *  - Chaos arms run in BENCH_CHAOS_REPS rounds (default 3); each round starts with
- *    one more healthy "off" crawl, which joins the off arm's samples, so the off
- *    medians the chaos arms are compared with span the whole bench.
+ *    one healthy "off" crawl, recorded as its own arm ("cheerio off, chaos phase"),
+ *    and the chaos arms are compared with that arm only. A runner's speed drifts
+ *    over the job: on 2026-12-02 the off crawls of the chaos phase ran at 665 req/s
+ *    against 716 earlier, so comparing chaos crawls with the earlier off crawls
+ *    read as a -6 to -8% drop that was the runner, not the SDK.
  *  - BENCH_AA=1 replaces "on" with a second "off" arm (and drops chaos/browser
  *    arms): an A/A run that shows how far identical crawls drift under this method.
  *
@@ -431,7 +434,7 @@ async function main(): Promise<void> {
     const t0 = Date.now();
     const r = await runChild(["--arm", JSON.stringify(spec), JSON.stringify(ports)]);
     process.stderr.write(
-      `  ${spec.name.padEnd(22)} ${r.throughput.toFixed(0).padStart(6)} req/s  ` +
+      `  ${spec.name.padEnd(24)} ${r.throughput.toFixed(0).padStart(6)} req/s  ` +
         `p99 ${r.handlerP99.toFixed(3)} ms  loop ${r.loopP99.toFixed(2)} ms  ` +
         `live +${r.heapDeltaMb.toFixed(1)} MB [${r.liveAt?.join(",")}]  rss +${r.rssDeltaMb.toFixed(0)} MB (peak +${r.peakRssMb.toFixed(0)})  end ${r.runEndMs.toFixed(0)} ms  (${((Date.now() - t0) / 1000).toFixed(1)} s)\n`,
     );
@@ -456,8 +459,9 @@ async function main(): Promise<void> {
       { name: "playwright on", crawler: "playwright", analytics: true, mode: "healthy", requests: nBrowser, baseline: "playwright off" },
     ]);
   }
-  // Each chaos round runs one more "off" crawl first, so the baseline is sampled
-  // through the whole bench and not only minutes before the chaos crawls.
+  // Each chaos round runs one "off" crawl first: the chaos arms' own baseline,
+  // sampled in the same minutes as the chaos crawls.
+  const chaosOff: ArmSpec = { ...cheerioOff, name: "cheerio off, chaos phase" };
   const chaos: ArmSpec[] = aa
     ? []
     : (["error500", "slow", "hang"] as const).map((mode) => ({
@@ -466,7 +470,7 @@ async function main(): Promise<void> {
         analytics: true,
         mode,
         requests: nCheerio,
-        baseline: cheerioOff.name,
+        baseline: chaosOff.name,
       }));
 
   try {
@@ -481,7 +485,7 @@ async function main(): Promise<void> {
       }
     }
     for (let i = 0; chaos.length > 0 && i < chaosReps; i++) {
-      await record(cheerioOff);
+      await record(chaosOff);
       for (const spec of chaos) await record(spec);
     }
   } finally {
