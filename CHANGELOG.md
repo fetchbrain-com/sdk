@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-02
+
+### Added
+- `ask()` option `answer: "auto"`: Ask writes an answer only when the question needs one.
+  Lookups get the matching `sources` for 1 credit; other questions get an `answer`.
+- `AskResponse.mode` (`"answer"` | `"sources"`): what an `answer: "auto"` ask returned.
+- The mock answers `answer: "auto"` asks and reports `mode: "answer"`.
+
 ## [0.12.2] - 2026-12-01
 
 ### Changed
