@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-02
+
 ### Added
 
 - `ask()` option `skipInvalid: true` leaves out sources whose page was found to be an error page, captcha, wall or empty record by the daily data health check (paid plans, when Ask is on for all of the account's API keys); the response adds `skippedInvalid`.
