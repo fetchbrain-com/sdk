@@ -388,12 +388,21 @@ export interface AskOptions {
    * answer can use one more Ask credit). "latest" = current pages only.
    */
   versions?: "latest" | "all";
+  /**
+   * Leave out sources whose page was found to be an error page, captcha,
+   * wall or empty record (pages are checked daily; paid plans, when Ask is
+   * on for all of the account's API keys).
+   * Pages not checked yet are kept.
+   */
+  skipInvalid?: boolean;
 }
 
 export interface AskResponse {
   sources: AskSource[];
   /** Sources left out by `memory` or `build: "latest"` (present when either applied). */
   skippedOld?: number;
+  /** Sources left out by `skipInvalid` (present when it was set). */
+  skippedInvalid?: number;
   /** Only with `answer: "auto"`: "sources" when the sources were enough, "answer" when one was written. */
   mode?: "answer" | "sources";
   answer?: string;

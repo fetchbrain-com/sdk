@@ -485,8 +485,10 @@ const res = await client.ask("what changed on the blue widget?", {
   memory: "recent",  // skip pages last learned over 24h ago ("any" = no limit)
   build: "latest",   // each scraper's newest build only ("all" = every build, or an exact build id)
   versions: "all",   // also read past versions of pages that changed
+  skipInvalid: true, // leave out error pages, captchas, walls and empty records
 });
-console.log(res.skippedOld); // sources left out by memory or build
+console.log(res.skippedOld);     // sources left out by memory or build
+console.log(res.skippedInvalid); // sources left out by skipInvalid
 for (const s of res.sources) console.log(s.version, s.learnedAt, s.pastVersion ?? false);
 ```
 
@@ -495,6 +497,11 @@ Past versions are off by default. Turn them on for a key in the dashboard
 earlier version is kept for 30 days. `versions: "all"` reads them with one
 more query, so an answer can use one more Ask credit. On a key without past
 versions, `versions: "all"` comes back `status: "rejected"`.
+
+`skipInvalid` uses the daily data health check (paid plans, when Ask is on
+for all of the account's API keys):
+pages found to be error pages, captchas, login or cookie walls, or empty
+records are left out. Pages not checked yet are kept.
 
 An answer can take tens of seconds, so `ask()` waits up to 60s by default.
 Change that for every call with the `askTimeout` option, or for one call

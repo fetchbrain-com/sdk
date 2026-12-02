@@ -60,4 +60,17 @@ describe("ask data controls", () => {
     expect(res.sources[1].learnedAt).toBe("2026-11-20T10:00:00.000Z");
     expect(res.skippedOld).toBe(1);
   });
+
+  it("sends skipInvalid only when given and returns skippedInvalid", async () => {
+    fetchMock.mockImplementation(
+      async () => new Response(JSON.stringify({ sources: [], status: "ok", credits: 1, skippedInvalid: 2 }), { status: 200 }),
+    );
+    const client = new FetchBrainClient({ apiKey: "fb_test_x" });
+    const res: AskResponse = await client.ask("blue widget", { skipInvalid: true });
+    expect(sent().skipInvalid).toBe(true);
+    expect(res.skippedInvalid).toBe(2);
+    fetchMock.mockClear();
+    await client.ask("blue widget");
+    expect(sent().skipInvalid).toBeUndefined();
+  });
 });
