@@ -161,6 +161,12 @@ function serve(): void {
           }
           if (path === "/v1/runs") return json(res, 200, { flags: [] });
           if (path === "/v1/analytics/config") return json(res, 200, { enabled: true, salt: "bench-salt", sampleRate: 1 });
+          if (path === "/v1/analytics/events" && process.env.BENCH_MOCK_NO_DECODE === "1") {
+            // Experiment: skip the mock's own gunzip + JSON.parse, so only the SDK's cost is measured.
+            stats.batches++;
+            stats.events++;
+            return json(res, 202, {});
+          }
           if (path === "/v1/analytics/events") {
             const body = JSON.parse(gunzipSync(raw).toString("utf8")) as { events: unknown[] };
             stats.batches++;

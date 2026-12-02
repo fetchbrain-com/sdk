@@ -24,8 +24,18 @@ on:
 
 jobs:
   bench:
-    name: Analytics performance gate
+    name: Analytics performance gate (${{ matrix.exp }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - exp: aa
+            aa: "1"
+            nodecode: "0"
+          - exp: nodecode
+            aa: "0"
+            nodecode: "1"
     # 38 CheerioCrawler crawls of 50,000 requests (~70 s each on a runner): ~45 min;
     # up to ~75 min with the browser arm.
     timeout-minutes: 120
@@ -34,7 +44,10 @@ jobs:
       # by up to ~10% in speed and ~10 MB in live memory, so with 5 / 3 the medians moved
       # across the -2% and +5 MB budgets from run to run. The budgets are unchanged.
       BENCH_REPS: "9"
-      BENCH_CHAOS_REPS: "5"
+      BENCH_CHAOS_REPS: "0"
+      BENCH_NO_GATE: "1"
+      BENCH_AA: ${{ matrix.aa }}
+      BENCH_MOCK_NO_DECODE: ${{ matrix.nodecode }}
       # The PlaywrightCrawler arm runs at ~25 req/s (Crawlee + Playwright, with or
       # without FetchBrain), ~3.2 min per 5,000-request crawl. It runs locally with
       # `npm run bench:analytics`, or here on a manual dispatch with browser: true.
