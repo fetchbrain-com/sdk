@@ -214,17 +214,17 @@ describe("analytics request lifecycle", () => {
     for (const e of api.events()) expect(e.props.runId).toBe(runId);
   });
 
-  it("the final flush overlaps the run report: a hanging events endpoint adds ~1.8 s, under the 2 s budget", { timeout: 30_000 }, async () => {
+  it("the final flush overlaps the run report: a hanging events endpoint adds ~1.2 s, under the 2 s budget", { timeout: 30_000 }, async () => {
     const api = createFakeApi();
     vi.spyOn(globalThis, "fetch" as any).mockImplementation((async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input)).pathname;
-      // Events hang until aborted; the run report takes 1.5 s.
+      // Events hang until aborted; the run report takes 0.9 s.
       if (path === "/v1/analytics/events") {
         return new Promise<Response>((_, reject) =>
           init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))),
         );
       }
-      if (path === "/v1/runs") await new Promise((r) => setTimeout(r, 1500));
+      if (path === "/v1/runs") await new Promise((r) => setTimeout(r, 900));
       return api.fetchImpl(input, init);
     }) as any);
     let lastHandlerEnd = 0;
@@ -235,9 +235,9 @@ describe("analytics request lifecycle", () => {
     FetchBrain.enhance(crawler, { apiKey: "fb_test_key", recall: false, ...ANALYTICS });
     await crawler.run([{ url: `${serverUrl}/item/overlap`, label: "DETAIL" }]);
     const runEnd = Date.now() - lastHandlerEnd;
-    // 1.8 s flush overlapping a 1.5 s report; sequential would be ~3.3 s.
-    expect(runEnd).toBeGreaterThanOrEqual(1700);
-    expect(runEnd).toBeLessThan(2600);
+    // 1.2 s flush overlapping a 0.9 s report; sequential would be ~2.1 s.
+    expect(runEnd).toBeGreaterThanOrEqual(1100);
+    expect(runEnd).toBeLessThan(1900);
   });
 
   it("reportRuns off: one stable run id per run, a new one per run()", { timeout: 30_000 }, async () => {

@@ -135,13 +135,13 @@ describe('AnalyticsQueue', () => {
     await q.stop();
   });
 
-  it('stop() with a hanging send resolves within 1800 ms of fake time', async () => {
+  it('stop() with a hanging send resolves within 1200 ms of fake time', async () => {
     const q = new AnalyticsQueue(() => new Promise(() => {}), { compress });
     q.start();
     q.push(ev(1));
     let done = false;
     const p = q.stop().then(() => { done = true; });
-    await settle(1_700);
+    await settle(1_100);
     expect(done).toBe(false);
     await settle(200);
     await p;
@@ -327,9 +327,9 @@ describe('AnalyticsQueue', () => {
     await settle(30_000);
     const t0 = Date.now();
     const done = q.stop();
-    await settle(1_800);
+    await settle(1_200);
     await done;
-    expect(Date.now() - t0).toBeLessThanOrEqual(1_800);
+    expect(Date.now() - t0).toBeLessThanOrEqual(1_200);
     expect(send).toHaveBeenCalledTimes(1);
   });
 
