@@ -518,6 +518,7 @@ export class FetchBrainClient {
       model?: string;
       memory?: AskOptions["memory"];
       versions?: AskOptions["versions"];
+      skipInvalid?: boolean;
     } = {
       query: question,
       answer: opts?.answer,
@@ -525,6 +526,7 @@ export class FetchBrainClient {
       model: opts?.model,
       memory: opts?.memory,
       versions: opts?.versions,
+      ...(opts?.skipInvalid === true ? { skipInvalid: true } : {}),
     };
 
     const platformBuildId = getPlatformBuildId();
