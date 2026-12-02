@@ -395,12 +395,18 @@ export function getCurrentContext(): RequestContext | undefined {
 /** The per-run analytics config, or null after the short config wait / on any failure. Never throws. */
 async function fetchAnalyticsConfig(client: FetchBrainClient) {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // Cancelled when the wait ends, so a slow or hanging API never keeps a request
+  // open in the background while the crawl runs.
+  const ac = new AbortController();
   const timeout = new Promise<null>((resolve) => {
-    timer = setTimeout(() => resolve(null), ANALYTICS_CONFIG_TIMEOUT_MS);
+    timer = setTimeout(() => {
+      ac.abort();
+      resolve(null);
+    }, ANALYTICS_CONFIG_TIMEOUT_MS);
     timer.unref?.();
   });
   try {
-    return await Promise.race([client.getAnalyticsConfig().catch(() => null), timeout]);
+    return await Promise.race([client.getAnalyticsConfig(ac.signal).catch(() => null), timeout]);
   } finally {
     if (timer) clearTimeout(timer);
   }
