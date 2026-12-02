@@ -146,9 +146,10 @@ export class AnalyticsQueue {
     this.flushMs = opts.flushMs ?? 30_000;
     this.capacity = opts.capacity ?? 10_000;
     this.outageCapacity = Math.min(opts.outageCapacity ?? 2_500, this.capacity);
-    // 1.8 s, not 2 s: the run-end budget is ≤2 s extra, and a timer set at the budget
-    // overshoots it by its own jitter.
-    this.finalFlushTimeoutMs = opts.finalFlushTimeoutMs ?? 1_800;
+    // 1.2 s, well under the run-end budget (≤2 s extra): the rest of the run's end
+    // (learn flush, run report, Crawlee's teardown) and timer jitter come on top,
+    // and on a busy 4-core machine that added 0.5-1 s to a 1.8 s bound.
+    this.finalFlushTimeoutMs = opts.finalFlushTimeoutMs ?? 1_200;
     this.maxBatchAttempts = opts.maxBatchAttempts ?? 5;
     this.maxBatchAgeMs = opts.maxBatchAgeMs ?? 600_000;
     this.maxBatchBytes = opts.maxBatchBytes ?? MAX_BATCH_BYTES;

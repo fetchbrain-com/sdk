@@ -1507,7 +1507,7 @@ export class FetchBrain {
           const result = await originalRun(...args);
           return result;
         } finally {
-          // Final analytics flush: bounded (1.8 s), never throws into the run.
+          // Final analytics flush: bounded (1.2 s), never throws into the run.
           let analyticsStop: Promise<void> | undefined;
           if (analyticsQueue) {
             try {
@@ -1517,7 +1517,7 @@ export class FetchBrain {
               logger.debug(`Analytics skipped: ${analyticsErr}`);
             }
             // Runs alongside the learn flush and run report below, so its bounded wait
-            // (1.8 s) overlaps theirs instead of adding to the run end. Never rejects.
+            // (1.2 s) overlaps theirs instead of adding to the run end. Never rejects.
             analyticsStop = analyticsQueue.stop().catch((analyticsErr: unknown) => {
               logger.debug(`Analytics flush skipped: ${analyticsErr}`);
             });

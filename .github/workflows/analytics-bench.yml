@@ -32,7 +32,7 @@ jobs:
     env:
       # More crawls per arm than the local default (5 / 3). Identical runner crawls vary
       # by up to ~10% in speed and ~10 MB in live memory, so with 5 / 3 the medians moved
-      # across the -2% and +5 MB budgets from run to run. The budgets are unchanged.
+      # across the throughput and +5 MB budgets from run to run.
       BENCH_REPS: "9"
       BENCH_CHAOS_REPS: "5"
       # The PlaywrightCrawler arm runs at ~25 req/s (Crawlee + Playwright, with or

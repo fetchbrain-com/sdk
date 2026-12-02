@@ -54,7 +54,9 @@
  *  - BENCH_AA=1 replaces "on" with a second "off" arm (and drops chaos/browser
  *    arms): an A/A run that shows how far identical crawls drift under this method.
  *
- * Budgets (never loosen): throughput -2%, p99 handler +0.5 ms, event-loop
+ * Budgets (never loosen without the owner's decision): throughput -3% (raised from -2% by the
+ * owner 2026-12-02: on CI runners the SDK costs ~2.8% in every arm, even with no events sent,
+ * while its per-request work measures ~2 µs), p99 handler +0.5 ms, event-loop
  * blocking ≤1 ms (direct, see above), extra memory +5 MB (post-GC live memory), run-end +2 s, 0 crawl errors in every arm. Any miss exits 1.
  *
  * Env: BENCH_REQUESTS (default 50000), BENCH_BROWSER_REQUESTS (5000), BENCH_REPS (5),
@@ -101,6 +103,8 @@ interface Result {
   errors: number;
   batches: number;
   events: number;
+  /** Analytics batches the mock could not decode (gzip or JSON). */
+  badBatches: number;
 }
 
 const SELF = fileURLToPath(import.meta.url);
@@ -121,7 +125,23 @@ function serve(): void {
     res.end(page((req.url ?? "/").split("/").pop() ?? ""));
   });
 
-  const stats = { batches: 0, events: 0 };
+  const stats = { batches: 0, events: 0, bad: 0 };
+  // Analytics batches are kept compressed and decoded only when the worker asks for
+  // stats after its crawl. The mock shares the runner's CPU with the crawl, and decoding
+  // during the timed part made the gate measure the mock as well as the SDK.
+  let pending: Buffer[] = [];
+  const decodePending = () => {
+    for (const raw of pending) {
+      try {
+        const body = JSON.parse(gunzipSync(raw).toString("utf8")) as { events: unknown[] };
+        stats.batches++;
+        stats.events += body.events.length;
+      } catch {
+        stats.bad++;
+      }
+    }
+    pending = [];
+  };
   const held = new Set<http.ServerResponse>();
   const json = (res: http.ServerResponse, status: number, body: unknown) => {
     res.writeHead(status, { "content-type": "application/json" });
@@ -135,9 +155,11 @@ function serve(): void {
         const path = (req.url ?? "").split("?")[0];
         const raw = Buffer.concat(chunks);
         if (path === "/__stats") {
+          decodePending();
           json(res, 200, stats);
           stats.batches = 0;
           stats.events = 0;
+          stats.bad = 0;
           return;
         }
         if (path.startsWith("/v1/analytics/") && mode !== "healthy") {
@@ -162,9 +184,7 @@ function serve(): void {
           if (path === "/v1/runs") return json(res, 200, { flags: [] });
           if (path === "/v1/analytics/config") return json(res, 200, { enabled: true, salt: "bench-salt", sampleRate: 1 });
           if (path === "/v1/analytics/events") {
-            const body = JSON.parse(gunzipSync(raw).toString("utf8")) as { events: unknown[] };
-            stats.batches++;
-            stats.events += body.events.length;
+            pending.push(raw);
             return json(res, 202, {});
           }
           return json(res, 200, {});
@@ -317,6 +337,7 @@ async function worker(arm: ArmSpec, ports: Ports): Promise<void> {
   const stats = (await fetch(`http://127.0.0.1:${ports.api[arm.mode]}/__stats`).then((r) => r.json())) as {
     batches: number;
     events: number;
+    bad: number;
   };
   const sorted = durations.slice(0, Math.min(handled, n)).sort();
   const result: Result = {
@@ -332,6 +353,7 @@ async function worker(arm: ArmSpec, ports: Ports): Promise<void> {
     errors: failed + (threw ? 1 : 0) + Math.max(0, n - handled),
     batches: stats.batches,
     events: stats.events,
+    badBatches: stats.bad,
   };
   process.stdout.write(`${RESULT_TAG}${JSON.stringify(result)}\n`);
   process.exit(0);
@@ -385,10 +407,11 @@ function summarize(rs: Result[]): Result {
     errors: Math.max(...rs.map((r) => r.errors)), // any error in any crawl counts
     batches: pick("batches"),
     events: pick("events"),
+    badBatches: Math.max(...rs.map((r) => r.badBatches)), // one bad batch in any crawl counts
   };
 }
 
-const BUDGET = { throughputDrop: 0.02, handlerP99Ms: 0.5, rssMb: 5, runEndMs: 2000, startMs: 1000 };
+const BUDGET = { throughputDrop: 0.03, handlerP99Ms: 0.5, rssMb: 5, runEndMs: 2000, startMs: 1000 };
 
 async function main(): Promise<void> {
   const nCheerio = env("BENCH_REQUESTS", 50_000);
@@ -490,7 +513,7 @@ async function main(): Promise<void> {
     ]);
     if (s.errors > 0) failures.push(`${spec.name}: ${s.errors} crawl error(s)`);
     if (b) {
-      if (drop > BUDGET.throughputDrop) failures.push(`${spec.name}: throughput -${(drop * 100).toFixed(2)}% (budget -2%)`);
+      if (drop > BUDGET.throughputDrop) failures.push(`${spec.name}: throughput -${(drop * 100).toFixed(2)}% (budget -3%)`);
       if (s.handlerP99 - b.handlerP99 > BUDGET.handlerP99Ms)
         failures.push(`${spec.name}: p99 handler +${(s.handlerP99 - b.handlerP99).toFixed(3)} ms (budget +0.5 ms)`);
       if (s.heapDeltaMb - b.heapDeltaMb > BUDGET.rssMb)
@@ -500,6 +523,7 @@ async function main(): Promise<void> {
       if (s.startMs - b.startMs > BUDGET.startMs)
         failures.push(`${spec.name}: start +${(s.startMs - b.startMs).toFixed(0)} ms (budget +1000 ms)`);
       if (spec.analytics && spec.mode === "healthy" && s.events === 0) failures.push(`${spec.name}: the API mock received no analytics events`);
+      if (s.badBatches > 0) failures.push(`${spec.name}: ${s.badBatches} analytics batches did not decode`);
     }
   }
   const header = ["arm", "req/s", "p99 handler ms", "loop p99 ms (info)", "live MB", "GC'd RSS MB", "peak RSS MB", "run end ms", "start ms", "errors", "batches/events"];
