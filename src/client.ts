@@ -512,7 +512,7 @@ export class FetchBrainClient {
 
     const askBody: {
       query: string;
-      answer?: boolean;
+      answer?: AskOptions["answer"];
       limit?: number;
       build?: string;
       model?: string;

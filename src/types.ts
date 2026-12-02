@@ -359,8 +359,12 @@ export interface AskSource {
 
 /** Options for one ask() call. */
 export interface AskOptions {
-  /** Also write an answer from the sources (default: sources only). */
-  answer?: boolean;
+  /**
+   * Also write an answer from the sources (default: sources only). `"auto"`
+   * writes one only when the question needs it: lookups get the sources
+   * (1 credit), other questions an answer. `mode` in the response says which.
+   */
+  answer?: boolean | "auto";
   /** Most sources to return (the API caps it). */
   limit?: number;
   /** Generation model slug for answer mode, or "byok" for your linked model. */
@@ -390,6 +394,8 @@ export interface AskResponse {
   sources: AskSource[];
   /** Sources left out by `memory` or `build: "latest"` (present when either applied). */
   skippedOld?: number;
+  /** Only with `answer: "auto"`: "sources" when the sources were enough, "answer" when one was written. */
+  mode?: "answer" | "sources";
   answer?: string;
   /**
    * "ok" — answered; "rejected" — the API refused this request (bad input,
