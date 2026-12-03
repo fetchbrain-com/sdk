@@ -671,13 +671,14 @@ never relearned.
 <a id="run-report"></a>
 
 When a run finishes, the SDK sends a small report containing exactly: the run
-id, start and end timestamps, totals for scraped, learned and recalled pages,
+id, how the run ended, start and end timestamps, totals for scraped, learned and recalled pages,
 requests skipped, late recalls and bypassed pages, per request label how many
 pages were scraped, came back empty or failed, and your build id only when
 `refreshOnRebuild` is on. It contains no URLs and no scraped data.
 
 | Field | Meaning |
 | --- | --- |
+| `status` | how the run ended: `succeeded`, `failed` (`run()` threw), `aborted` or `migrated` (see below) |
 | `scraped` | pages whose handler ran to completion (unknown pages, and known pages matched by `alwaysRun`) |
 | `learned` | records the brain accepted from this run |
 | `recalled` | known pages served from memory, whether or not their handler also ran |
@@ -692,6 +693,14 @@ per-label counts are the exception: they count every attempt, so failure and
 empty rates see each retry. Each `run()` call gets its own run id: on a platform that sets
 a run id, the first call uses it as-is and later calls in the same process
 (another `run()`, or a second crawler) add `-2`, `-3` and so on.
+
+On the Apify platform an aborted run, or one moved to another server
+(a migration), is stopped before `run()` returns. When Crawlee announces it
+(its `aborting` / `migrating` events), the SDK sends the report straight away
+with status `aborted` or `migrated`, together with any pending learns. A run
+killed without that notice, for example when it runs out of memory, sends no
+report. Stopping a crawl from your code, or reaching a limit such as
+`maxRequestsPerCrawl`, counts as `succeeded`.
 
 Requests skipped is what saves you requests. Late recalls are pages that came
 from the queue without a [pre-recall](#recall-at-enqueue-time-prerecall):
@@ -762,7 +771,7 @@ forwarded as-is — keep secrets out of them on requests FetchBrain handles,
 or route those requests through `skipLabels`, which sends nothing for them.
 
 `ask()` sends your question and options. At the end of a run the SDK also sends a small
-[run report](#run-report): run id, start/end timestamps, scraped/learned/recalled
+[run report](#run-report): run id, how the run ended, start/end timestamps, scraped/learned/recalled
 counts, requests skipped, late recalls and bypassed counts, per-label page counts, and a build id only with `refreshOnRebuild`
 (`reportRuns: false` turns it off).
 

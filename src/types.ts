@@ -42,8 +42,16 @@ export interface RunLabelCounts {
 }
 
 /** End-of-run report body (counts and labels only). */
+/**
+ * How a run ended. `failed`: `run()` threw. `aborted` / `migrated`: Crawlee's aborting /
+ * migrating event (an Apify abort or a move to another server) arrived before the run ended.
+ * Stopping a crawl from code, or hitting a limit such as maxRequestsPerCrawl, is `succeeded`.
+ */
+export type RunStatus = "succeeded" | "failed" | "aborted" | "migrated";
+
 export interface RunReport {
   runId: string;
+  status?: RunStatus;
   build?: string;
   startedAt?: string;
   endedAt?: string;

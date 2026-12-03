@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The run report says how the run ended: `status` is `succeeded`, `failed`, `aborted` or `migrated`
+  (also exported as the `RunStatus` type).
+
+### Fixed
+- A run aborted or migrated on Apify now sends its run report and pending learns when Crawlee announces
+  the abort or migration. Before, the process was stopped before the end of `run()`, so nothing was sent.
+
 ## [0.14.0] - 2026-12-02
 
 ### Added

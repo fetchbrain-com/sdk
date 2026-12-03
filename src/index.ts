@@ -69,4 +69,5 @@ export type {
   DriftItem,
   RunFlag,
   RunReport,
+  RunStatus,
 } from "./types";
