@@ -842,7 +842,7 @@ export class FetchBrainClient {
   }
 
   /** Fetch the analytics config for this key. Never throws: failure returns null. */
-  async getAnalyticsConfig(): Promise<{
+  async getAnalyticsConfig(signal?: AbortSignal): Promise<{
     salt: string;
     sampleRate: number;
     pauseUntil?: number;
@@ -855,7 +855,7 @@ export class FetchBrainClient {
         sampleRate?: unknown;
         pauseUntil?: unknown;
         enabled?: unknown;
-      }>("/v1/analytics/config", { method: "GET" });
+      }>("/v1/analytics/config", { method: "GET" }, undefined, { signal });
       this.analyticsCircuitBreaker.recordSuccess();
       if (!r || typeof r.enabled !== "boolean") return null;
       // `enabled` decides first: a disabled reply is honoured whether or not it carries a salt.
@@ -869,6 +869,7 @@ export class FetchBrainClient {
         enabled: true,
       };
     } catch (error) {
+      if (signal?.aborted) return null; // the caller stopped waiting: not an API failure
       this.noteRefusal(error);
       if (isOutage(error)) this.analyticsCircuitBreaker.recordFailure();
       this.logger.debug("Analytics config fetch failed:", error);

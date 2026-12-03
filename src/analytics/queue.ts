@@ -9,9 +9,10 @@ export interface QueueOptions {
   flushMs?: number;
   capacity?: number;
   /**
-   * Events kept while the API is failing (default 2,500, ~0.7 MB): the oldest beyond this are
-   * dropped, counted. Back to `capacity` after the next successful send. Run totals are exact
-   * counters, not events, so an outage only thins the per-request detail.
+   * Events kept while the API is failing, or while a send has been in flight for over a second
+   * (default 1,000, about 1 MB): the oldest beyond this are dropped, counted. Back to `capacity`
+   * after the next successful send. Run totals are exact counters, not events, so an outage only
+   * thins the per-request detail.
    */
   outageCapacity?: number;
   finalFlushTimeoutMs?: number;
@@ -97,6 +98,9 @@ interface Job {
   gz?: Uint8Array;
 }
 
+/** A send still unanswered after this long counts as an outage for the ring's capacity. */
+const SLOW_SEND_MS = 1_000;
+
 export class AnalyticsQueue {
   dropped = 0;
   sampleRate = 1;
@@ -118,6 +122,8 @@ export class AnalyticsQueue {
   private pending: Job | undefined;
 
   private readonly ring: (AnalyticsEvent | undefined)[];
+  /** When the send in flight started (epoch ms), 0 when none is. */
+  private sendStartedAt = 0;
   // Absolute indexes: the oldest event is `startIdx`, the next write is `endIdx`.
   private startIdx = 0;
   private endIdx = 0;
@@ -145,7 +151,7 @@ export class AnalyticsQueue {
     this.maxBatch = opts.maxBatch ?? 250;
     this.flushMs = opts.flushMs ?? 30_000;
     this.capacity = opts.capacity ?? 10_000;
-    this.outageCapacity = Math.min(opts.outageCapacity ?? 2_500, this.capacity);
+    this.outageCapacity = Math.min(opts.outageCapacity ?? 1_000, this.capacity);
     // 1.2 s, well under the run-end budget (≤2 s extra): the rest of the run's end
     // (learn flush, run report, Crawlee's teardown) and timer jitter come on top,
     // and on a busy 4-core machine that added 0.5-1 s to a 1.8 s bound.
@@ -174,8 +180,11 @@ export class AnalyticsQueue {
   }
 
   push(e: AnalyticsEvent): void {
-    // While sends are failing, hold fewer events: an outage must not grow memory to the full ring.
-    const cap = this.failures > 0 ? this.outageCapacity : this.capacity;
+    // While sends are failing, or one hangs (no failure yet: a send times out only after 5 s),
+    // hold fewer events: an outage must not grow memory to the full ring.
+    const outage =
+      this.failures > 0 || (this.sendStartedAt > 0 && Date.now() - this.sendStartedAt >= SLOW_SEND_MS);
+    const cap = outage ? this.outageCapacity : this.capacity;
     while (this.endIdx - this.startIdx >= cap) {
       this.ring[this.startIdx % this.capacity] = undefined;
       this.startIdx++;
@@ -347,10 +356,13 @@ export class AnalyticsQueue {
 
     if (gen !== this.generation) return false;
     let result: SendResult = null;
+    this.sendStartedAt = Date.now();
     try {
       result = await this.send(gz, ac.signal);
     } catch {
       result = null;
+    } finally {
+      this.sendStartedAt = 0;
     }
     if (gen !== this.generation) return false; // abandoned by stop(): discard
     this.current = undefined;

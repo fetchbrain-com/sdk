@@ -34,7 +34,7 @@ interface Batch {
   events: { name: string; custom?: boolean; props: Record<string, any> }[];
 }
 
-function createFakeApi(opts: { config?: () => unknown | Promise<unknown> } = {}) {
+function createFakeApi(opts: { config?: (signal?: AbortSignal | null) => unknown | Promise<unknown> } = {}) {
   const batches: Batch[] = [];
   const paths: string[] = [];
   const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -45,7 +45,7 @@ function createFakeApi(opts: { config?: () => unknown | Promise<unknown> } = {})
       return new Response(JSON.stringify({}), { status: 200 });
     }
     if (path === "/v1/analytics/config") {
-      const cfg = opts.config ? await opts.config() : {};
+      const cfg = opts.config ? await opts.config(init?.signal) : {};
       return new Response(JSON.stringify(cfg), { status: 200 });
     }
     const body = init?.body ? JSON.parse(init.body as string) : undefined;
@@ -440,6 +440,27 @@ describe("run config", () => {
     expect(Date.now() - t0).toBeLessThan(8_000);
     expect(api.named("request")).toHaveLength(1);
     for (const e of api.events()) expect(e.props).not.toHaveProperty("client");
+  });
+
+  it("a config fetch that outlasts the wait is cancelled, not left open during the crawl", { timeout: 30_000 }, async () => {
+    let signal: AbortSignal | null | undefined;
+    const api = useApi({
+      config: (s) => {
+        signal = s;
+        return new Promise(() => {});
+      },
+    });
+    let abortedDuringCrawl: boolean | undefined;
+    const crawler = new CheerioCrawler(
+      { requestHandler: async () => void (abortedDuringCrawl = signal?.aborted) },
+      storage(),
+    );
+    FetchBrain.enhance(crawler, { apiKey: "fb_test_key", ...ANALYTICS });
+    await crawler.run([{ url: `${serverUrl}/item/1` }]);
+    expect(signal).toBeDefined();
+    expect(abortedDuringCrawl).toBe(true);
+    // Cancelled by the SDK, not an outage: events still go out.
+    expect(api.named("request")).toHaveLength(1);
   });
 
   it("two run() calls: two run_started/run_finished pairs with different runIds", { timeout: 30_000 }, async () => {
