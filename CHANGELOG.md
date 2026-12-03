@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Learns are batched for up to 1 s (was 50 ms) so each request carries more entries; the end of a run still sends pending learns at once. Recall batching is unchanged.
+
 ## [0.15.0] - 2026-12-03
 
 ### Added

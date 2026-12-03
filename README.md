@@ -253,7 +253,7 @@ interface FetchBrainConfig {
   refreshOnRebuild?: boolean; // Scope learn, recall and ask to the current build (*_BUILD_ID env var) (default: false)
   timeout?: number; // Handler-time recall and stats timeout in ms, 1-2147483647 (default: 1500)
   askTimeout?: number; // ask() timeout in ms, 1-2147483647 (default: 60000); a per-call `timeout` wins
-  batch?: { maxSize?: number; maxWait?: number }; // Request batching (default: 50 items / 50ms)
+  batch?: { maxSize?: number; maxWait?: number }; // Request batching (default: 50 items; waits 50ms for recalls, 1s for learns)
   circuitBreaker?: {
     failureThreshold?: number; // Failures before the circuit opens (default: 3)
     resetTimeout?: number; // ms before a retry is allowed (default: 30000)

@@ -8,9 +8,20 @@ import type { BatchConfig, LearnedData, RecallResult, Logger, LearnResponse, Raw
 export const MAX_CONCURRENT_LEARN_FLUSHES = 3;
 export const MAX_QUEUED_LEARNS = 500;
 
-const DEFAULT_CONFIG: BatchConfig = {
+/** Recall answers a request that is waiting, so its batch window stays short. */
+const DEFAULT_RECALL_CONFIG: BatchConfig = {
   maxSize: 50,
   maxWait: 50, // 50ms
+};
+
+/**
+ * Learns are sent in the background and each request counts at least 10 toward
+ * the learn cap, so a longer window packs more entries into each request. The
+ * run-end flush (forceFlush) does not wait for it.
+ */
+const DEFAULT_LEARN_CONFIG: BatchConfig = {
+  maxSize: 50,
+  maxWait: 1_000, // 1s
 };
 
 interface PendingRequest {
@@ -42,7 +53,7 @@ export class RequestBatcher {
     logger: Logger,
   ) {
     this.executor = executor;
-    this.config = { ...DEFAULT_CONFIG, ...config };
+    this.config = { ...DEFAULT_RECALL_CONFIG, ...config };
     this.logger = logger;
   }
 
@@ -173,7 +184,7 @@ export class LearnBatcher {
     logger: Logger,
   ) {
     this.executor = executor;
-    this.config = { ...DEFAULT_CONFIG, ...config };
+    this.config = { ...DEFAULT_LEARN_CONFIG, ...config };
     this.logger = logger;
   }
 

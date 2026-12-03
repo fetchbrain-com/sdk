@@ -38,3 +38,61 @@ describe("LearnBatcher", () => {
     expect(executor.mock.calls[0][0][0]).toEqual({ request: { url: "https://x/a", method: "POST", uniqueKey: "k1" }, data: { v: 1 } });
   });
 });
+
+describe("batch timing", () => {
+  const entry = (i: number) => ({ url: `https://x/${i}` });
+
+  it("learns flush after 1,000 ms or 50 entries", async () => {
+    vi.useFakeTimers();
+    try {
+      const executor = vi.fn(async () => ({ learned: 1, status: "success" as const }));
+      const b = new LearnBatcher(executor, {}, log);
+
+      // Below 50 entries nothing is sent before 1,000 ms.
+      for (let i = 0; i < 3; i++) void b.learn(entry(i), { v: i });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(executor).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(executor).toHaveBeenCalledTimes(1);
+      expect(executor.mock.calls[0][0]).toHaveLength(3);
+
+      // The 50th queued entry flushes at once, without waiting for the timer.
+      for (let i = 0; i < 50; i++) void b.learn(entry(100 + i), { v: i });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(executor).toHaveBeenCalledTimes(2);
+      expect(executor.mock.calls[1][0]).toHaveLength(50);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recall batching still flushes after 50 ms", async () => {
+    vi.useFakeTimers();
+    try {
+      const executor = vi.fn(async () => new Map());
+      const b = new RequestBatcher(executor, {}, log);
+      void b.query({ url: "https://x/a" });
+      await vi.advanceTimersByTimeAsync(49);
+      expect(executor).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(executor).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("forceFlush sends pending learns at once, without waiting for the timer", async () => {
+    vi.useFakeTimers();
+    try {
+      const executor = vi.fn(async () => ({ learned: 1, status: "success" as const }));
+      const b = new LearnBatcher(executor, {}, log);
+      void b.learn(entry(1), { v: 1 });
+      expect(executor).not.toHaveBeenCalled();
+      await b.forceFlush(); // no timer advance
+      expect(executor).toHaveBeenCalledTimes(1);
+      expect(b.getQueueSize()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
