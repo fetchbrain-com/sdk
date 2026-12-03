@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-03
+
 ### Added
 - The run report says how the run ended: `status` is `succeeded`, `failed`, `aborted` or `migrated`
   (also exported as the `RunStatus` type).
