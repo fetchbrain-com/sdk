@@ -166,10 +166,12 @@ app.post("/v1/learn", (req, res) => {
   }
 
   if (LEARN_CAP !== undefined && stats.learned >= LEARN_CAP) {
+    const now = new Date();
+    const resetsAt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)).toISOString();
     return res.status(403).json({
-      error: "Monthly learning limit reached. It resets on the 1st of the month (UTC).",
+      error: `Fair-use learning limit reached for this billing period. It resets on ${resetsAt.slice(0, 10)} (UTC); recall keeps working.`,
       code: "FORBIDDEN",
-      details: { code: "LEARN_CAP_EXCEEDED" },
+      details: { code: "LEARN_CAP_EXCEEDED", resetsAt },
     });
   }
 

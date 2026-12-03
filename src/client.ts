@@ -118,10 +118,22 @@ class ApiError extends Error {
     public readonly code?: string,
     /** Seconds from a `Retry-After` header, when the API sent one. */
     public readonly retryAfterSec?: number,
+    /** `details.resetsAt` (epoch ms): when the account's billing period renews. Only a valid future time. */
+    public readonly resetsAtMs?: number,
   ) {
     super(`API error: ${status} ${statusText}`);
     this.name = "ApiError";
   }
+}
+
+/**
+ * A cap reply's `details.resetsAt` as epoch ms, or undefined when it is not
+ * an ISO string for a future time (never throws: an odd value falls back).
+ */
+export function parseResetsAt(v: unknown): number | undefined {
+  if (typeof v !== "string") return undefined;
+  const ms = Date.parse(v);
+  return Number.isFinite(ms) && ms > Date.now() ? ms : undefined;
 }
 
 /** 4xx replies that mean this exact batch can never be accepted; any other 4xx is retried. */
@@ -670,15 +682,19 @@ export class FetchBrainClient {
       if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
         this.noteRefusal(error);
         if (error.code === "LEARN_CAP_EXCEEDED") {
+          // The account's billing period renews at details.resetsAt; an API
+          // that didn't send one (or an unusable one) means the 1st (UTC).
           const now = new Date();
-          const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
+          const until = error.resetsAtMs ?? Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
           // Always extend (a shorter 429 pause may already be active).
-          this.learnPausedUntil = Math.max(this.learnPausedUntil, monthStart);
+          this.learnPausedUntil = Math.max(this.learnPausedUntil, until);
           this.notifyQuota("learn");
-          if (this.learnCapWarnedUntil < monthStart) {
-            this.learnCapWarnedUntil = monthStart;
+          if (this.learnCapWarnedUntil < until) {
+            this.learnCapWarnedUntil = until;
             this.logger.warn(
-              "FetchBrain monthly learning limit reached — learning is paused until the 1st (UTC); recall keeps working.",
+              error.resetsAtMs !== undefined
+                ? `FetchBrain learning limit reached for this billing period — learning is paused until ${new Date(until).toISOString().slice(0, 10)} (UTC); recall keeps working.`
+                : "FetchBrain monthly learning limit reached — learning is paused until the 1st (UTC); recall keeps working.",
             );
           }
         } else if (error.status === 429) {
@@ -959,15 +975,17 @@ export class FetchBrainClient {
       if (!response.ok) {
         let serverError: string | undefined;
         let code: string | undefined;
+        let resetsAtMs: number | undefined;
         try {
           const errBody = (await readBody(response, (r) => r.json())) as {
             error?: unknown;
             code?: unknown;
-            details?: { code?: unknown };
+            details?: { code?: unknown; resetsAt?: unknown };
           };
           if (typeof errBody.error === "string") serverError = errBody.error;
           const specific = errBody.details?.code ?? errBody.code;
           if (typeof specific === "string") code = specific;
+          resetsAtMs = parseResetsAt(errBody.details?.resetsAt);
         } catch {
           // Non-JSON error body — no machine-readable code to carry.
         }
@@ -977,6 +995,7 @@ export class FetchBrainClient {
           serverError,
           code,
           parseRetryAfter(response.headers.get("Retry-After")),
+          resetsAtMs,
         );
       }
 

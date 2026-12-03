@@ -80,6 +80,50 @@ describe("learn cap / learn 4xx handling", () => {
     vi.useRealTimers();
   });
 
+  it("learn pause ends at details.resetsAt", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-03T10:00:00Z"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const body = JSON.stringify({
+      error: "Monthly learning limit reached.",
+      code: "FORBIDDEN",
+      details: { code: "LEARN_CAP_EXCEEDED", resetsAt: "2026-12-17T00:00:00.000Z" },
+    });
+    const a = api(() => new Response(body, { status: 403 }));
+    const c = newClient();
+    await c.learn({ url: "https://p/1" }, {});
+    vi.setSystemTime(new Date("2026-12-16T23:59:59Z"));
+    await c.learn({ url: "https://p/2" }, {});
+    expect(a.learnCalls()).toBe(1); // still paused the day before
+    const msg = warn.mock.calls.map((args) => args.join(" ")).find((m) => m.includes("learning limit"));
+    expect(msg).toBeDefined();
+    expect(msg).not.toContain("1st");
+    expect(msg).toContain("2026-12-17");
+    vi.setSystemTime(new Date("2026-12-17T00:00:01Z"));
+    await c.learn({ url: "https://p/3" }, {});
+    expect(a.learnCalls()).toBe(2); // the billing period renewed
+    vi.useRealTimers();
+  });
+
+  it("an odd or past resetsAt falls back to the 1st of next month (UTC), never throws", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    for (const resetsAt of ["soon", 12, "2020-01-01T00:00:00Z", null]) {
+      vi.setSystemTime(new Date("2026-12-03T10:00:00Z"));
+      const body = JSON.stringify({ error: "x", details: { code: "LEARN_CAP_EXCEEDED", resetsAt } });
+      const a = api(() => new Response(body, { status: 403 }));
+      const c = newClient();
+      expect((await c.learn({ url: "https://p/1" }, {})).status).toBe("rejected");
+      vi.setSystemTime(new Date("2026-12-31T23:59:00Z"));
+      await c.learn({ url: "https://p/2" }, {});
+      expect(a.learnCalls()).toBe(1);
+      vi.setSystemTime(new Date("2027-01-01T00:00:01Z"));
+      await c.learn({ url: "https://p/3" }, {});
+      expect(a.learnCalls()).toBe(2);
+      vi.unstubAllGlobals();
+    }
+    vi.useRealTimers();
+  });
+
   it("the cap code pauses learning whatever 4xx status carries it", async () => {
     const a = api(() => new Response(capBody, { status: 429 }));
     const c = newClient();
