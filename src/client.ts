@@ -16,6 +16,8 @@ import type {
   DriftItem,
   RunFlag,
   RunReport,
+  UsageLimit,
+  UsageWarning,
 } from "./types";
 import { CircuitBreaker } from "./circuit-breaker";
 import { RequestBatcher, LearnBatcher } from "./batch";
@@ -136,6 +138,33 @@ export function parseResetsAt(v: unknown): number | undefined {
   return Number.isFinite(ms) && ms > Date.now() ? ms : undefined;
 }
 
+/** How each limit reads in the usage warning log line. */
+const USAGE_LIMIT_LABELS: Record<UsageLimit, string> = {
+  recalls: "recalls",
+  lookups: "recall lookups",
+  learns: "learns",
+  askCredits: "Ask credits",
+  askPages: "pages Ask can read",
+  analyticsEvents: "analytics events",
+};
+
+/**
+ * `X-FB-Usage-Warning` (`recalls=82,learns=91`) as [limit, percent] pairs.
+ * Entries that aren't a known limit with a whole percent from 80 to 1000 are
+ * dropped, so a malformed header yields nothing. Never throws.
+ */
+export function parseUsageWarningHeader(header: string | null): Array<[UsageLimit, number]> {
+  if (!header) return [];
+  const out: Array<[UsageLimit, number]> = [];
+  for (const part of header.split(",")) {
+    const m = /^\s*([A-Za-z]+)=(\d{1,4})\s*$/.exec(part);
+    if (!m || !Object.prototype.hasOwnProperty.call(USAGE_LIMIT_LABELS, m[1])) continue;
+    const percent = Number(m[2]);
+    if (percent >= 80 && percent <= 1000) out.push([m[1] as UsageLimit, percent]);
+  }
+  return out;
+}
+
 /** 4xx replies that mean this exact batch can never be accepted; any other 4xx is retried. */
 const TERMINAL_ANALYTICS_STATUSES = new Set([400, 413, 415, 422]);
 /** Pause after an analytics 429 without a usable Retry-After (the API rate window is 10 s). */
@@ -244,6 +273,9 @@ export class FetchBrainClient {
    */
   private recallCapped = false;
   private quotaListener: ((cap: "recall" | "learn") => void) | undefined;
+  /** Usage warnings seen this run (highest percent per limit); reset by beginRun(). */
+  private runUsageWarnings = new Map<UsageLimit, UsageWarning>();
+  private usageWarningListeners = new Set<(warning: UsageWarning) => void>();
   /** Valid, normalized scraper name (option, else env var); undefined = default memory. */
   private scraperName: string | undefined;
   /** Change counts, accumulated once per learn HTTP batch (never per learn() promise). */
@@ -337,6 +369,56 @@ export class FetchBrainClient {
    */
   beginRun(): void {
     this.recallCapped = false;
+    this.runUsageWarnings.clear();
+  }
+
+  /**
+   * Call `listener` when the account reaches 80% or more of a monthly limit
+   * (recalls, recall lookups, learns, Ask credits, pages Ask can read,
+   * analytics events): each limit once per run. A listener that throws is
+   * ignored; it never breaks the crawl. Returns a function that removes it.
+   */
+  onUsageWarning(listener: (warning: UsageWarning) => void): () => void {
+    this.usageWarningListeners.add(listener);
+    return () => {
+      this.usageWarningListeners.delete(listener);
+    };
+  }
+
+  /** Limits at 80% or more seen this run, highest percent first (the run summary). */
+  usageWarnings(): UsageWarning[] {
+    return [...this.runUsageWarnings.values()].sort((a, b) => b.percent - a.percent);
+  }
+
+  /** A successful reply's usage warning header: log and notify each limit once per run. Never throws. */
+  private noteUsageWarning(headers: Headers): void {
+    try {
+      const pairs = parseUsageWarningHeader(headers.get("X-FB-Usage-Warning"));
+      if (pairs.length === 0) return;
+      const resetsMs = parseResetsAt(headers.get("X-FB-Usage-Resets-At"));
+      const resetsAt = resetsMs !== undefined ? new Date(resetsMs).toISOString() : undefined;
+      for (const [limit, percent] of pairs) {
+        const seen = this.runUsageWarnings.get(limit);
+        const warning: UsageWarning = { limit, percent, ...(resetsAt ? { resetsAt } : {}) };
+        if (seen) {
+          if (percent > seen.percent) this.runUsageWarnings.set(limit, { ...seen, percent });
+          continue;
+        }
+        this.runUsageWarnings.set(limit, warning);
+        this.logger.warn(
+          `${percent}% of this month's ${USAGE_LIMIT_LABELS[limit]} used` + (resetsAt ? ` (resets ${resetsAt.slice(0, 10)})` : ""),
+        );
+        for (const listener of this.usageWarningListeners) {
+          try {
+            listener({ ...warning });
+          } catch (err) {
+            this.logger.debug("Usage warning listener failed:", err);
+          }
+        }
+      }
+    } catch (err) {
+      this.logger.debug("Usage warning skipped:", err);
+    }
   }
 
   /** Called (never throws into the caller) when a limit is first seen. Pass undefined to clear. */
@@ -998,6 +1080,8 @@ export class FetchBrainClient {
           resetsAtMs,
         );
       }
+
+      this.noteUsageWarning(response.headers);
 
       if (extra?.lenientBody) {
         // Success is an empty body or a JSON object; anything else (HTML from a

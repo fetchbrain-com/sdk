@@ -271,6 +271,20 @@ export interface LogUrlRequest {
   userData: Record<string, unknown>;
 }
 
+/** A monthly limit a usage warning can name. */
+export type UsageLimit = "recalls" | "lookups" | "learns" | "askCredits" | "askPages" | "analyticsEvents";
+
+/**
+ * Passed to `crawler.fetchBrain.onUsageWarning` listeners: the account has used
+ * `percent`% (80 or more) of this month's `limit`. Each limit once per run.
+ */
+export interface UsageWarning {
+  limit: UsageLimit;
+  percent: number;
+  /** When the limit resets (ISO), when the API said. */
+  resetsAt?: string;
+}
+
 /** Info passed to `onRecalled` when remembered data is delivered in place of a live scrape */
 export interface RecalledEvent {
   url: string;

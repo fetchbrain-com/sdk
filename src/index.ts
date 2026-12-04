@@ -70,4 +70,6 @@ export type {
   RunFlag,
   RunReport,
   RunStatus,
+  UsageLimit,
+  UsageWarning,
 } from "./types";

@@ -199,6 +199,16 @@ function safeOnQuotaReached(client: FetchBrainClient, listener: ((cap: "recall" 
   }
 }
 
+/** "usage warnings: learns 91%, recalls 85%", or "" when no limit warned this run. Never throws. */
+function usageWarningsSummary(client: FetchBrainClient): string {
+  try {
+    const warnings = client.usageWarnings();
+    return warnings.length > 0 ? `, usage warnings: ${warnings.map((w) => `${w.limit} ${w.percent}%`).join(", ")}` : "";
+  } catch {
+    return "";
+  }
+}
+
 /** Change totals from the client; a client without them (or a failure) reads as none. */
 function safeChangeStats(client: FetchBrainClient) {
   try {
@@ -1583,7 +1593,8 @@ export class FetchBrain {
               logger.info(
                 `👀 Observe run finished: learned: ${run.learned}, scraped: ${run.scraped}, changed: ${changes.changed}` +
                   (skipLabels ? `, bypassed: ${run.bypassed}` : "") +
-                  `, duration: ${duration}s`,
+                  `, duration: ${duration}s` +
+                  usageWarningsSummary(client),
               );
               if (changes.known > 0) {
                 logger.info(
@@ -1599,7 +1610,8 @@ export class FetchBrain {
                 (skipLabels ? `, bypassed: ${run.bypassed}` : "") +
                 (run.dropped ? `, dropped: ${run.dropped}` : "") +
                 (showChanged ? `, changed: ${changes.changed}` : "") +
-                `, duration: ${duration}s`,
+                `, duration: ${duration}s` +
+                usageWarningsSummary(client),
             );
             // Pages recalled only after their fetch could have skipped it. The tip does
             // not apply with retryOnBlocked (its blocked-check needs the fetch) or with
