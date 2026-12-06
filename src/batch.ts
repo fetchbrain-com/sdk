@@ -15,14 +15,20 @@ const DEFAULT_RECALL_CONFIG: BatchConfig = {
 };
 
 /**
- * Learns are sent in the background and each request counts at least 10 toward
- * the learn cap, so a longer window packs more entries into each request. The
- * run-end flush (forceFlush) does not wait for it.
+ * During a crawler run, learns are sent in the background and each request
+ * counts at least 10 toward the learn cap, so a longer window packs more entries
+ * into each request. The run-end flush (forceFlush) does not wait for it.
  */
 const DEFAULT_LEARN_CONFIG: BatchConfig = {
   maxSize: 50,
   maxWait: 1_000, // 1s
 };
+
+/**
+ * Outside a crawler run a caller usually awaits each learn() in turn, so the
+ * window stays as short as recall's: a 1 s wait would slow every call.
+ */
+export const IDLE_LEARN_WAIT_MS = 50;
 
 interface PendingRequest {
   ref: string;
@@ -177,15 +183,40 @@ export class LearnBatcher {
    * "room" when only some fit, and the rest would then be dropped.
    */
   private roomWaiters: (() => void)[] = [];
+  /** A crawler run is in progress: wait the full window (see setRunActive). */
+  private runActive = false;
+  /** Epoch ms until which queued batches are held (e.g. the API asked to slow down). */
+  private holdUntil: () => number;
 
   constructor(
     executor: LearnBatchExecutor,
     config: Partial<BatchConfig> = {},
     logger: Logger,
+    holdUntil: () => number = () => 0,
   ) {
     this.executor = executor;
     this.config = { ...DEFAULT_LEARN_CONFIG, ...config };
     this.logger = logger;
+    this.holdUntil = holdUntil;
+  }
+
+  /**
+   * In a crawler run, entries wait up to `maxWait` to fill a batch; otherwise at
+   * most IDLE_LEARN_WAIT_MS, so a standalone `await learn()` returns quickly.
+   */
+  setRunActive(active: boolean): void {
+    this.runActive = active;
+  }
+
+  private windowMs(): number {
+    return this.runActive ? this.config.maxWait : Math.min(this.config.maxWait, IDLE_LEARN_WAIT_MS);
+  }
+
+  /** Arm the flush timer (no-op when one is armed). */
+  private schedule(delayMs: number): void {
+    if (!this.flushTimeout) {
+      this.flushTimeout = setTimeout(() => this.flush(), Math.max(0, delayMs));
+    }
   }
 
   /**
@@ -210,11 +241,13 @@ export class LearnBatcher {
         return;
       }
 
-      // Schedule flush if not already scheduled
-      if (!this.flushTimeout) {
-        this.flushTimeout = setTimeout(() => this.flush(), this.config.maxWait);
-      }
+      this.schedule(this.windowMs());
     });
+  }
+
+  /** True when queued batches are being held (see the constructor's holdUntil). */
+  isHeld(): boolean {
+    return Date.now() < this.holdUntil();
   }
 
   /** True when another learn() would be dropped for lack of backlog room. */
@@ -252,12 +285,21 @@ export class LearnBatcher {
    * Start sending the next batch, unless MAX_CONCURRENT_LEARN_FLUSHES are
    * already in flight — a settling flush starts the next one.
    */
-  private flush(): void {
+  private flush(force = false): void {
     if (this.inFlight.size >= MAX_CONCURRENT_LEARN_FLUSHES) {
       if (this.flushTimeout) {
         clearTimeout(this.flushTimeout);
         this.flushTimeout = null;
       }
+      return;
+    }
+    // Held: send nothing until the hold ends, then resume. The run-end flush
+    // (force) never waits it out.
+    const heldUntil = this.holdUntil();
+    if (!force && Date.now() < heldUntil) {
+      if (this.flushTimeout) clearTimeout(this.flushTimeout);
+      this.flushTimeout = null;
+      this.schedule(heldUntil - Date.now());
       return;
     }
     const run = this.flushOnce();
@@ -268,8 +310,8 @@ export class LearnBatcher {
       // wake one waiter per free slot below.
       if (this.queue.length >= this.config.maxSize) {
         this.flush();
-      } else if (this.queue.length > 0 && !this.flushTimeout) {
-        this.flushTimeout = setTimeout(() => this.flush(), this.config.maxWait);
+      } else if (this.queue.length > 0) {
+        this.schedule(this.windowMs());
       }
       const free = MAX_QUEUED_LEARNS - this.queue.length;
       for (const wake of this.roomWaiters.splice(0, Math.max(0, free))) wake();
@@ -295,10 +337,19 @@ export class LearnBatcher {
     try {
       const result = await this.executor(entries);
 
-      // Resolve all pending requests with the batch result
-      for (const r of batch) {
-        r.resolve(result);
+      // The API may refuse single entries of an accepted batch (`rejected`, by
+      // index): those resolve as not learned; the rest get the batch result.
+      const refused = new Map<number, string>();
+      for (const item of Array.isArray(result?.rejected) ? result.rejected : []) {
+        if (Number.isInteger(item?.index) && item.index >= 0 && item.index < batch.length) {
+          refused.set(item.index, item.code);
+        }
       }
+      batch.forEach((r, i) => {
+        const code = refused.get(i);
+        if (code === undefined) r.resolve(result);
+        else r.resolve({ status: "rejected", learned: 0, errors: [code === "ENTRY_TOO_LARGE" ? "too_large" : code] });
+      });
     } catch (error) {
       // Reject all pending requests
       for (const r of batch) {
@@ -315,7 +366,7 @@ export class LearnBatcher {
     // Drain everything queued (possibly several batches) AND wait for flushes
     // started earlier — otherwise learns still in flight are lost at shutdown.
     while (this.queue.length > 0 || this.inFlight.size > 0) {
-      if (this.queue.length > 0) this.flush();
+      if (this.queue.length > 0) this.flush(true);
       await Promise.allSettled([...this.inFlight]);
     }
   }

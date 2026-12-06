@@ -83,7 +83,7 @@ describe("usage warnings", () => {
   });
 
   it("onUsageWarning gets each limit once per run; a throwing listener never breaks the crawl", { timeout: 30_000 }, async () => {
-    const api = fakeApi(() => "recalls=85,learns=91");
+    const api = fakeApi(() => "recalls=85,askCredits=91");
     vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);
     const crawler = new CheerioCrawler({ requestHandler: async ({ pushData }) => pushData({ a: 1 }) }, storage());
     const enhanced = FetchBrain.enhance(crawler, { apiKey: "fb_test_key", preRecall: false, maxConcurrency: 1 } as any);
@@ -96,9 +96,10 @@ describe("usage warnings", () => {
 
     expect(seen).toEqual([
       { limit: "recalls", percent: 85, resetsAt: RESETS },
-      { limit: "learns", percent: 91, resetsAt: RESETS },
+      { limit: "askCredits", percent: 91, resetsAt: RESETS },
     ]);
-    expect(infoLines.join("\n")).toMatch(/usage warnings: learns 91%, recalls 85%/);
+    // Product words in the summary, not wire names.
+    expect(infoLines.join("\n")).toMatch(/usage warnings: Ask credits 91%, recalls 85%/);
   });
 
   it("ignores a malformed header and unknown limits; no reset date when none was sent", { timeout: 30_000 }, async () => {

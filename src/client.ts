@@ -48,7 +48,17 @@ const MAX_BULK_ITEMS = 90;
 const KEY_REJECTED_PAUSE_MS = 60_000;
 const BULK_RECALL_CONCURRENCY = 5; // Chunks in flight at once — caps enqueue latency for huge seed lists without stampeding the API
 const MAX_LEARN_ENTRIES = 50; // API's MAX_ENTRIES_PER_REQUEST for /v1/learn
-const MAX_LEARN_DATA_BYTES = 50 * 1024; // Largest per-entry cap of any plan (JSON length of data); the free plan's is 20 KB
+const MAX_LEARN_DATA_BYTES = 50 * 1024; // Largest per-entry cap of any plan (UTF-8 bytes of the data's JSON); the API enforces each plan's own
+/** Learn rate limit without a usable Retry-After: the API's rate window is 10 s. */
+const LEARN_RATE_LIMIT_PAUSE_SEC = 10;
+/** Longest hold on queued learns after a rate limit, whatever Retry-After says. */
+const LEARN_RATE_LIMIT_MAX_SEC = 60;
+/** Longest learn-limit pause, whatever resetsAt says (a billing period is at most a month). */
+const MAX_LEARN_CAP_PAUSE_MS = 32 * 24 * 60 * 60 * 1000;
+/** One warning per run for every page refused as too large, whichever side refused it. */
+const TOO_LARGE_WARNING =
+  "Some pages were too large to learn (over 20 KB on the free plan, 50 KB on paid plans), so they were not learned " +
+  "and will be fetched again on later runs. Use extractForLearning to keep only the fields you need.";
 
 /**
  * A 4xx is the API refusing THIS request (hard cap, bad input, auth), not the
@@ -156,7 +166,7 @@ function budgetPauseText(resetsAtMs: number | undefined): string {
     : "for the rest of this run";
 }
 
-/** How each limit reads in the usage warning log line. */
+/** How each limit reads in the usage warning log line and the run summary. */
 const USAGE_LIMIT_LABELS: Record<UsageLimit, string> = {
   recalls: "recalls",
   lookups: "recall lookups",
@@ -165,6 +175,11 @@ const USAGE_LIMIT_LABELS: Record<UsageLimit, string> = {
   askPages: "pages Ask can read",
   analyticsEvents: "analytics events",
 };
+
+/** A limit's product name ("Ask credits" for `askCredits`); never throws. */
+export function usageLimitLabel(limit: UsageLimit): string {
+  return Object.prototype.hasOwnProperty.call(USAGE_LIMIT_LABELS, limit) ? USAGE_LIMIT_LABELS[limit] : String(limit);
+}
 
 /**
  * `X-FB-Usage-Warning` (`recalls=82,learns=91`) as [limit, percent] pairs.
@@ -269,9 +284,14 @@ export class FetchBrainClient {
   private logger: Logger;
   /**
    * Epoch ms until which learns are paused after the API reported the monthly
-   * learn cap — the start of the next UTC month, when the cap resets. 0 = not paused.
+   * learn cap — when the billing period renews. 0 = not paused.
    */
   private learnPausedUntil = 0;
+  /**
+   * Epoch ms until which queued learns are held after a learn rate limit (429).
+   * New learns still queue; the batches are sent once the hold ends.
+   */
+  private learnRateLimitedUntil = 0;
   /**
    * Set by a 401 (key invalid or revoked): calls answer locally until then
    * instead of each paying a failing round-trip. A pause, not a permanent stop:
@@ -280,8 +300,8 @@ export class FetchBrainClient {
    */
   private keyRejectedUntil = 0;
   private keyRejectedWarned = false;
-  /** The oversized-page warning is shown once per client, then logged at debug. */
-  private warnedOversizeLearn = false;
+  /** Learn refusal codes already warned about this run (one warning per code); reset by beginRun(). */
+  private learnRefusalsWarned = new Set<string>();
   /** Warn about the learn cap once per pause, independent of the pause state. */
   private learnCapWarnedUntil = 0;
   /**
@@ -375,6 +395,7 @@ export class FetchBrainClient {
       (entries) => this.executeBatchLearn(entries),
       clampBatch(this.config.batch, MAX_LEARN_ENTRIES),
       this.logger,
+      () => this.learnRateLimitedUntil,
     );
   }
 
@@ -412,7 +433,25 @@ export class FetchBrainClient {
     this.learnBudgetUntil = 0;
     this.recallBudgetWarned = false;
     this.learnBudgetWarned = false;
+    this.learnRefusalsWarned.clear();
     this.runUsageWarnings.clear();
+    // Learns wait up to the full batch window while a crawler runs.
+    this.learnBatcher.setRunActive(true);
+  }
+
+  /** End of a run(): learns outside a run are sent after a short window again. */
+  endRun(): void {
+    this.learnBatcher.setRunActive(false);
+  }
+
+  /** Warn once per run per refusal code; repeats go to debug. */
+  private warnLearnRefusal(code: string, message: string): void {
+    if (this.learnRefusalsWarned.has(code)) {
+      this.logger.debug(message);
+      return;
+    }
+    this.learnRefusalsWarned.add(code);
+    this.logger.warn(message);
   }
 
   /**
@@ -607,23 +646,23 @@ export class FetchBrainClient {
     // are kept or refused together: learning only the ones that fit would later
     // recall a listing with items missing and no sign that anything is.
     const processed = this.extractForLearning(data);
-    // UTF-8 bytes, the unit the API enforces, not characters.
-    if (new TextEncoder().encode(JSON.stringify(processed)).length > MAX_LEARN_DATA_BYTES) {
-      const message =
-        `A page's data is over the ${MAX_LEARN_DATA_BYTES / 1024}KB learn limit, so it was not learned ` +
-        "and will be fetched again on later runs. Use extractForLearning to keep only the fields you need.";
-      if (this.warnedOversizeLearn) this.logger.debug(message);
-      else this.logger.warn(message);
-      this.warnedOversizeLearn = true;
+    // UTF-8 bytes, the unit the API enforces, not characters. A smaller plan
+    // limit is enforced by the API, per entry (see LearnBatcher).
+    if (Buffer.byteLength(JSON.stringify(processed), "utf8") > MAX_LEARN_DATA_BYTES) {
+      this.warnLearnRefusal("ENTRY_TOO_LARGE", TOO_LARGE_WARNING);
       return { status: "rejected", learned: 0, errors: ["too_large"] };
     }
     try {
-      return await this.learnBatcher.learn(request, processed);
+      const result = await this.learnBatcher.learn(request, processed);
+      if (result.errors?.includes("too_large")) this.warnLearnRefusal("ENTRY_TOO_LARGE", TOO_LARGE_WARNING);
+      return result;
     } catch (error) {
-      if (error instanceof ApiError && error.code === "LEARN_CAP_EXCEEDED") {
-        return { status: "rejected", learned: 0 };
+      // The batch's refusal was already reported once (executeBatchLearn), so
+      // each of its entries only logs at debug.
+      this.logger.debug("Learn not sent:", error);
+      if (error instanceof ApiError && error.code === "ENTRY_TOO_LARGE") {
+        return { status: "rejected", learned: 0, errors: ["too_large"] };
       }
-      this.logger.warn("Learn failed:", error);
       return { status: "rejected", learned: 0 };
     }
   }
@@ -795,6 +834,10 @@ export class FetchBrainClient {
   ): Promise<LearnResponse> {
     // Entries arrive already extracted and size-checked by learn().
     if (entries.length === 0) return { status: "rejected", learned: 0 };
+    // A limit reached after these were queued: the API would refuse them too.
+    if (Date.now() < this.learnPausedUntil || Date.now() < this.learnBudgetUntil) {
+      return { status: "rejected", learned: 0 };
+    }
 
     const request: LearnRequest = { entries };
 
@@ -844,8 +887,11 @@ export class FetchBrainClient {
           // The account's billing period renews at details.resetsAt; an API
           // that didn't send one (or an unusable one) means the 1st (UTC).
           const now = new Date();
-          const until = error.resetsAtMs ?? Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
-          // Always extend (a shorter 429 pause may already be active).
+          const until = Math.min(
+            error.resetsAtMs ?? Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1),
+            now.getTime() + MAX_LEARN_CAP_PAUSE_MS,
+          );
+          // Always extend (an earlier pause may already be active).
           this.learnPausedUntil = Math.max(this.learnPausedUntil, until);
           this.notifyQuota("learn");
           if (this.learnCapWarnedUntil < until) {
@@ -857,13 +903,33 @@ export class FetchBrainClient {
             );
           }
         } else if (error.status === 429) {
-          const waitMs = Math.min(Math.max(error.retryAfterSec ?? 30, 1), 3600) * 1000;
-          this.learnPausedUntil = Math.max(this.learnPausedUntil, Date.now() + waitMs);
-          this.logger.debug(`Learn rate-limited; pausing learns for ${waitMs / 1000}s`);
+          // Hold the queued batches for Retry-After (bounded), then resume. The
+          // entries of this batch are not learned.
+          const waitSec = Math.ceil(
+            Math.min(Math.max(error.retryAfterSec ?? LEARN_RATE_LIMIT_PAUSE_SEC, 1), LEARN_RATE_LIMIT_MAX_SEC),
+          );
+          this.learnRateLimitedUntil = Math.max(this.learnRateLimitedUntil, Date.now() + waitSec * 1000);
+          this.warnLearnRefusal(
+            "RATE_LIMITED",
+            `Learning is rate limited: queued learns wait ${waitSec}s, then resume; recall keeps working. ` +
+              "Pages refused meanwhile are fetched again on later runs.",
+          );
+        } else if (error.code === "ENTRY_TOO_LARGE") {
+          this.warnLearnRefusal("ENTRY_TOO_LARGE", TOO_LARGE_WARNING);
+        } else {
+          const code = error.code ?? String(error.status);
+          this.warnLearnRefusal(
+            code,
+            `Some learns were refused (${code}), so those pages will be fetched again on later runs.`,
+          );
         }
         throw error;
       }
       this.circuitBreaker.recordFailure();
+      this.warnLearnRefusal(
+        "unreachable",
+        "Some learns could not be sent (FetchBrain API unreachable), so those pages will be fetched again on later runs; your crawl continues.",
+      );
       throw error;
     }
   }
@@ -1224,6 +1290,8 @@ export class FetchBrainClient {
    * Lets the crawler slow to the API's pace instead of queueing without limit.
    */
   async waitForLearnRoom(timeoutMs: number): Promise<boolean> {
+    // While learns are held, waiting would only stall handlers: answer at once.
+    if (this.learnBatcher.isHeld()) return !this.learnBatcher.isBacklogFull();
     return this.learnBatcher.waitForRoom(timeoutMs);
   }
 

@@ -17,6 +17,7 @@ import {
   setScrapeContext,
   clearScrapeContext,
   clipText,
+  usageLimitLabel,
 } from "./client";
 import { createLogger } from "./logger";
 import { getPlatformBuildId } from "./native-context";
@@ -194,6 +195,14 @@ function safeBeginRun(client: FetchBrainClient): void {
   }
 }
 
+function safeEndRun(client: FetchBrainClient): void {
+  try {
+    client.endRun();
+  } catch {
+    // no run tracking on this client
+  }
+}
+
 function safeQuotaState(client: FetchBrainClient): QuotaState {
   try {
     return client.quotaState();
@@ -217,11 +226,13 @@ function recallRateNote(state: QuotaState, savingsPercent: string): string {
   return `(${savingsPercent}%)`;
 }
 
-/** "usage warnings: learns 91%, recalls 85%", or "" when no limit warned this run. Never throws. */
+/** "usage warnings: Ask credits 91%, recall lookups 85%", or "" when no limit warned this run. Never throws. */
 function usageWarningsSummary(client: FetchBrainClient): string {
   try {
     const warnings = client.usageWarnings();
-    return warnings.length > 0 ? `, usage warnings: ${warnings.map((w) => `${w.limit} ${w.percent}%`).join(", ")}` : "";
+    return warnings.length > 0
+      ? `, usage warnings: ${warnings.map((w) => `${usageLimitLabel(w.limit)} ${w.percent}%`).join(", ")}`
+      : "";
   } catch {
     return "";
   }
@@ -1703,6 +1714,7 @@ export class FetchBrain {
               }
             }
           } finally {
+            safeEndRun(client);
             await analyticsStop;
           }
           })().catch((endErr: unknown) => {

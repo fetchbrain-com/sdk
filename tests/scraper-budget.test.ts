@@ -37,8 +37,8 @@ const accountRecallCap = (): Refusal => ({
 });
 const rateLimited = (): Refusal => ({
   status: 429,
-  body: { error: "Too many requests", details: { code: "RATE_LIMITED" } },
-  headers: { "Retry-After": "30" },
+  body: { error: "Too many recall requests. Slow down and retry.", code: "RATE_LIMITED" },
+  headers: { "Retry-After": "10" },
 });
 
 function reply(r: Refusal): Response {
@@ -214,7 +214,7 @@ describe("a limit never fails a request recalled at enqueue time", () => {
 });
 
 describe("rate limits", () => {
-  it("429 on recall doesn't pause recall; Retry-After applies to that request only", async () => {
+  it("429 falls back live for that request and never pauses recall", async () => {
     let limited = true;
     const api = createFakeApi({ recall: () => (limited ? rateLimited() : undefined) });
     vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);

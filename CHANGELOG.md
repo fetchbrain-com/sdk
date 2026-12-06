@@ -5,23 +5,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.16.0] - Unreleased
 
 ### Added
+- Usage warnings at 80%: when the account has used 80% or more of a monthly limit (recalls, recall lookups,
+  learns, Ask credits, pages Ask can read), the SDK logs `N% of this month's … used (resets YYYY-MM-DD)` once per
+  limit per run, and the run summary lists it (`usage warnings: Ask credits 91%, recalls 85%`).
+  `crawler.fetchBrain.onUsageWarning(listener)` is called once per limit per run, and
+  `crawler.fetchBrain.usageWarnings()` returns this run's warnings (types `UsageLimit`, `UsageWarning`).
 - Scraper budgets: when a scraper's monthly recall or learn budget (set in the dashboard) is reached, the SDK logs
   one warning per run, pauses recall (pages are fetched live) or learning (recall keeps working) for that scraper only,
   and the run summary says `(this scraper's recall budget reached)`. Account limits keep their messages.
 - `quotaState()` can return `recall_budget` or `learn_budget`, and `onQuotaReached` listeners can receive them
   (types `QuotaState`, `QuotaCap`).
 - A rejected `ask()` carries the API's reason in `code`, e.g. `ASK_CAP_EXCEEDED`.
+- A recall the API refused (a limit, a budget or a rate limit) is marked `refused: true` next to `fallback`.
 - `StatsResponse` types `aiAddon`, `limits.scraperCap`, `account.scrapers` and `account.scrapersOverPlan`.
+- `LearnResponse.rejected`: entries of a learn batch the API refused, by position.
+
+### Changed
+- **A page's learned data is limited to 50 KB, measured in UTF-8 bytes (was 100 KB, in characters).** The API
+  enforces each plan's limit (20 KB on the free plan). A page over it is not learned, is not counted in the run
+  summary's `learned`, and is fetched again on later runs; the SDK warns once per run.
+- When the account's learning limit is reached, learning pauses until the billing period renews (the date the API
+  sends), not the 1st of the month (UTC); the warning names that date.
+- `quotaState()` now returns `QuotaState`, `onQuotaReached` listeners receive `QuotaCap`, and `AskResponse.code`
+  accepts any string. Code that switches exhaustively over the old `"recall" | "learn"` union, or annotates a listener
+  with it, needs the new cases.
+- During `crawler.run()`, learns are batched for up to 1 s (was 50 ms) so each request carries more entries; the end
+  of a run still sends pending learns at once. Outside a run (e.g. `brain.learn()` without Crawlee) learns are still
+  sent after 50 ms. Recall batching is unchanged.
+- Learn refusals other than the learning limit are logged once per run per reason, not once per page. When the API
+  rate-limits learning, queued learns wait for its `Retry-After` (at most 60 s) and then resume, instead of being
+  dropped; recall keeps working.
 
 ### Fixed
 - A request whose fetch was skipped at enqueue time is no longer failed when its recall is refused by a limit or a
-  rate limit: it is retried with a live fetch.
-
-### Changed
-- Learns are batched for up to 1 s (was 50 ms) so each request carries more entries; the end of a run still sends pending learns at once. Recall batching is unchanged.
+  rate limit: it is retried with a live fetch (so it needs a request retry left; see the README).
 
 ## [0.15.0] - 2026-12-03
 

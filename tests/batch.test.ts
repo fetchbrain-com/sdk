@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
 import { RequestBatcher, LearnBatcher } from "../src/batch";
 import { createLogger } from "../src/logger";
+import { FetchBrainClient } from "../src/client";
+import { FetchBrain } from "../src/enhance";
 
 const log = createLogger("info", false);
 
@@ -42,11 +44,12 @@ describe("LearnBatcher", () => {
 describe("batch timing", () => {
   const entry = (i: number) => ({ url: `https://x/${i}` });
 
-  it("learns flush after 1,000 ms or 50 entries", async () => {
+  it("during a crawler run, learns flush after 1,000 ms or 50 entries", async () => {
     vi.useFakeTimers();
     try {
       const executor = vi.fn(async () => ({ learned: 1, status: "success" as const }));
       const b = new LearnBatcher(executor, {}, log);
+      b.setRunActive(true);
 
       // Below 50 entries nothing is sent before 1,000 ms.
       for (let i = 0; i < 3; i++) void b.learn(entry(i), { v: i });
@@ -93,6 +96,123 @@ describe("batch timing", () => {
       expect(b.getQueueSize()).toBe(0);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("outside a run, learns flush after 50 ms", async () => {
+    vi.useFakeTimers();
+    try {
+      const executor = vi.fn(async () => ({ learned: 1, status: "success" as const }));
+      const b = new LearnBatcher(executor, {}, log);
+      void b.learn(entry(1), { v: 1 });
+      await vi.advanceTimersByTimeAsync(49);
+      expect(executor).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(executor).toHaveBeenCalledTimes(1);
+      // After the run ends the short window applies again.
+      b.setRunActive(true);
+      b.setRunActive(false);
+      void b.learn(entry(2), { v: 2 });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(executor).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds queued batches until the hold ends, then resumes; forceFlush does not wait it out", async () => {
+    vi.useFakeTimers();
+    try {
+      let holdUntil = Date.now() + 10_000;
+      const executor = vi.fn(async () => ({ learned: 1, status: "success" as const }));
+      const b = new LearnBatcher(executor, { maxSize: 1, maxWait: 0 }, log, () => holdUntil);
+      const done = [b.learn(entry(1), { v: 1 }), b.learn(entry(2), { v: 2 })];
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(executor).not.toHaveBeenCalled();
+      expect(b.isHeld()).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(executor).toHaveBeenCalledTimes(2);
+      await Promise.all(done);
+
+      holdUntil = Date.now() + 60_000;
+      void b.learn(entry(3), { v: 3 });
+      await b.forceFlush(); // no timer advance: sent at once
+      expect(executor).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("LearnBatcher per-entry refusals", () => {
+  it("entries the API refused in an accepted batch resolve as not learned; the rest get the batch result", async () => {
+    const result = {
+      learned: 2,
+      status: "partial" as const,
+      rejected: [{ index: 1, code: "ENTRY_TOO_LARGE" }, { index: 7, code: "ENTRY_TOO_LARGE" }, { index: -1, code: "X" }],
+    };
+    const executor = vi.fn(async () => result);
+    const b = new LearnBatcher(executor, { maxSize: 3, maxWait: 0 }, log);
+    const [a, big, c] = await Promise.all([
+      b.learn({ url: "https://x/a" }, { v: 1 }),
+      b.learn({ url: "https://x/big" }, { v: 2 }),
+      b.learn({ url: "https://x/c" }, { v: 3 }),
+    ]);
+    expect(executor).toHaveBeenCalledTimes(1);
+    expect(a).toBe(result);
+    expect(c).toBe(result);
+    expect(big).toEqual({ status: "rejected", learned: 0, errors: ["too_large"] });
+  });
+});
+
+describe("learn latency", () => {
+  function learnApi() {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ learned: 1, status: "success" }), { status: 201 }));
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  it("a standalone brain.learn() is sent after 50 ms, not the 1 s run window", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = learnApi();
+      const brain = new FetchBrain({ apiKey: "fb_test_1", baseUrl: "http://x" });
+      let settled = false;
+      const done = brain.learn({ url: "https://x/a", data: { v: 1 } }).then((r) => {
+        settled = true;
+        return r;
+      });
+      await vi.advanceTimersByTimeAsync(49);
+      expect(fetchMock).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(settled).toBe(true);
+      expect(await done).toMatchObject({ status: "success" });
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("during a run learns wait the 1 s window; after the run, 50 ms again", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = learnApi();
+      const client = new FetchBrainClient({ apiKey: "fb_test_1", baseUrl: "http://x" });
+      client.beginRun();
+      void client.learn({ url: "https://x/a" }, { v: 1 });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(fetchMock).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      client.endRun();
+      void client.learn({ url: "https://x/b" }, { v: 2 });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
     }
   });
 });

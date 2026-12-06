@@ -135,7 +135,7 @@ describe("multi-item pages", () => {
     ]);
 
     expect(api.learns().map((e: any) => e.request.uniqueKey)).toEqual(["small-1"]);
-    const warnings = warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("learn limit"));
+    const warnings = warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("too large to learn"));
     expect(warnings).toHaveLength(1);
     const summary = info.mock.calls.map((c) => String(c[0])).find((m) => m.includes("Finished!"));
     expect(summary).toMatch(/learned: 1,/); // the small page only — not 201

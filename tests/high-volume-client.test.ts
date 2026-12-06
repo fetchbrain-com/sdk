@@ -92,6 +92,8 @@ describe("high-volume client behaviour", () => {
 });
 
 describe("learn size limit is measured in UTF-8 bytes", () => {
+  beforeEach(() => vi.spyOn(console, "warn").mockImplementation(() => {}));
+  afterEach(() => vi.restoreAllMocks());
   it("refuses multi-byte data under 50K characters but over 50KB; takes ASCII just under the limit", async () => {
     const calls = stubApi((_p, body) =>
       new Response(JSON.stringify({ learned: body.entries.length, status: "success" }), { status: 201 }),

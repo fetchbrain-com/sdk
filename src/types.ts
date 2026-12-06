@@ -357,6 +357,8 @@ export interface LearnResponse {
   drift?: DriftItem[];
   /** recall:false: entries memory already knew (fetches recall would have skipped). */
   known?: number;
+  /** Entries of this batch the API refused (by position), e.g. `ENTRY_TOO_LARGE`; the rest were learned. */
+  rejected?: Array<{ index: number; code: string }>;
 }
 
 /** Stats response from the API */

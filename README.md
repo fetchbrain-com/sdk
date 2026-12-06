@@ -253,7 +253,7 @@ interface FetchBrainConfig {
   refreshOnRebuild?: boolean; // Scope learn, recall and ask to the current build (*_BUILD_ID env var) (default: false)
   timeout?: number; // Handler-time recall and stats timeout in ms, 1-2147483647 (default: 1500)
   askTimeout?: number; // ask() timeout in ms, 1-2147483647 (default: 60000); a per-call `timeout` wins
-  batch?: { maxSize?: number; maxWait?: number }; // Request batching (default: 50 items; waits 50ms for recalls, 1s for learns)
+  batch?: { maxSize?: number; maxWait?: number }; // Request batching (default: 50 items; waits 50ms for recalls, 1s for learns during crawler.run(), else 50ms)
   circuitBreaker?: {
     failureThreshold?: number; // Failures before the circuit opens (default: 3)
     resetTimeout?: number; // ms before a retry is allowed (default: 30000)
@@ -538,11 +538,14 @@ unreachable.
   falls behind, a handler waits briefly (at most 5s, counted toward Crawlee's
   `requestHandlerTimeoutSecs`) for learns to catch up;
   past that the page is not learned, and the crawl carries on.
-- A page's data is learned whole or not at all, up to **50KB** (20KB on the free plan,
-  after `extractForLearning`). A page over the limit is not learned and is fetched
-  again on later runs; the SDK warns the first time. A listing of many records
-  can pass 50KB even when each record is small — use `extractForLearning` to
-  keep only the fields you need.
+- A page's data is learned whole or not at all, up to **50KB** on paid plans and
+  **20KB** on the free plan (UTF-8 bytes of its JSON, after `extractForLearning`).
+  A page over your plan's limit is not learned and is fetched again on later runs;
+  the SDK warns once per run. A listing of many records can pass the limit even
+  when each record is small — use `extractForLearning` to keep only the fields
+  you need.
+- If the API asks the SDK to slow down, queued learns wait (at most 60s) and then
+  resume; recall keeps working.
 - The run summary's `learned` counts only records from learns the API accepted.
 
 ## Learning with `Dataset.pushData`
@@ -625,9 +628,21 @@ into your `failedRequestHandler` rather than disappearing silently.
 
 ### Monthly limits and scraper budgets
 
-Reaching a limit never fails your crawl either. When the account's monthly
+Reaching a limit doesn't stop your crawl. When the account's monthly
 recall limit is reached, recall pauses and pages are fetched normally; at the
 learning limit, learns pause and recall keeps working.
+
+One case needs a retry: a request that skipped its fetch at enqueue time
+([`preRecall`](#recall-at-enqueue-time-prerecall)) and whose recall is then
+refused by a limit or a rate limit is retried with a live fetch. With
+`maxRequestRetries: 0`, or on its last retry, there is no retry left, so that
+request fails into your `failedRequestHandler`.
+
+**Usage warnings.** When the account reaches 80% of a monthly limit, the SDK
+logs one warning per limit per run, and the run summary lists it.
+`crawler.fetchBrain.onUsageWarning(listener)` calls `listener` with
+`{ limit, percent, resetsAt }` once per limit per run, and
+`crawler.fetchBrain.usageWarnings()` returns this run's warnings.
 
 **Scraper budgets.** You can give each named [scraper](#name-your-scraper-scraper)
 its own monthly recall, learn and Ask budget in the dashboard. When a scraper
