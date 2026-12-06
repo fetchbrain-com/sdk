@@ -1,6 +1,17 @@
 import { AsyncLocalStorage } from "async_hooks";
 import { randomUUID } from "crypto";
-import type { DriftItem, FetchBrainConfig, RunReport, RunStatus, LearnedData, Logger, RawRequest, RecallResult } from "./types";
+import type {
+  DriftItem,
+  FetchBrainConfig,
+  RunReport,
+  RunStatus,
+  LearnedData,
+  Logger,
+  RawRequest,
+  RecallResult,
+  QuotaCap,
+  QuotaState,
+} from "./types";
 import {
   FetchBrainClient,
   setScrapeContext,
@@ -183,7 +194,7 @@ function safeBeginRun(client: FetchBrainClient): void {
   }
 }
 
-function safeQuotaState(client: FetchBrainClient): "ok" | "recall_cap" | "learn_cap" {
+function safeQuotaState(client: FetchBrainClient): QuotaState {
   try {
     return client.quotaState();
   } catch {
@@ -191,12 +202,19 @@ function safeQuotaState(client: FetchBrainClient): "ok" | "recall_cap" | "learn_
   }
 }
 
-function safeOnQuotaReached(client: FetchBrainClient, listener: ((cap: "recall" | "learn") => void) | undefined): void {
+function safeOnQuotaReached(client: FetchBrainClient, listener: ((cap: QuotaCap) => void) | undefined): void {
   try {
     client.onQuotaReached(listener);
   } catch {
     // no quota tracking on this client
   }
+}
+
+/** The run summary's note after "recalled: N/M": a recall limit when one paused recall, else the percent. */
+function recallRateNote(state: QuotaState, savingsPercent: string): string {
+  if (state === "recall_cap") return "(monthly recall limit reached)";
+  if (state === "recall_budget") return "(this scraper's recall budget reached)";
+  return `(${savingsPercent}%)`;
 }
 
 /** "usage warnings: learns 91%, recalls 85%", or "" when no limit warned this run. Never throws. */
@@ -1107,6 +1125,16 @@ export class FetchBrain {
           (request as { skipNavigation?: boolean }).skipNavigation &&
           !(aiResult.known && aiResult.data)
         ) {
+          // A refused recall (a monthly limit, this scraper's budget, a rate limit)
+          // must never fail the crawl: clear skipNavigation and retry, so the
+          // retry fetches the page live (the unknown marker means no second recall).
+          if (aiResult.refused) {
+            (request as { skipNavigation?: boolean }).skipNavigation = false;
+            request.userData = { ...request.userData, __fetchBrainResult: { known: false } };
+            throw new Error(
+              `FetchBrain: ${shownUrl() ?? "a request"} skipped its fetch at enqueue time and its recall was refused by a limit — retrying with a live fetch.`,
+            );
+          }
           // A fallback result means the API was unreachable, not that the memory
           // expired — that's transient, so leave the request retryable: the next
           // attempt recalls again and may restore the data. Only an authoritative
@@ -1496,6 +1524,8 @@ export class FetchBrain {
               // quota_reached: once per run per cap.
               const quotaSeen = new Set<string>();
               safeOnQuotaReached(client, (cap) => {
+                // quota_reached names account limits only; a scraper budget is not one.
+                if (cap !== "recall" && cap !== "learn") return;
                 if (quotaSeen.has(cap)) return;
                 quotaSeen.add(cap);
                 collector?.quotaReached(cap);
@@ -1603,7 +1633,7 @@ export class FetchBrain {
               }
             } else logger.info(
               `🧠 Finished! recalled: ${run.recalled}/${managedRequests} ` +
-                (safeQuotaState(client) === "recall_cap" ? "(monthly recall limit reached)" : `(${savingsPercent}%)`) +
+                recallRateNote(safeQuotaState(client), savingsPercent) +
                 ", " +
                 `requests skipped: ${run.requestsSkipped}, ` +
                 `learned: ${run.learned}, scraped: ${run.scraped}` +

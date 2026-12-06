@@ -285,6 +285,17 @@ export interface UsageWarning {
   resetsAt?: string;
 }
 
+/**
+ * Where this client stands against its limits (`crawler.fetchBrain.quotaState()`):
+ * `recall_cap` / `learn_cap` — the account's monthly limit is reached;
+ * `recall_budget` / `learn_budget` — this scraper's monthly budget (set in the
+ * dashboard) is reached. Recall states win over learn states, account over scraper.
+ */
+export type QuotaState = "ok" | "recall_cap" | "learn_cap" | "recall_budget" | "learn_budget";
+
+/** The limit passed to `onQuotaReached` listeners. */
+export type QuotaCap = "recall" | "learn" | "recall_budget" | "learn_budget";
+
 /** Info passed to `onRecalled` when remembered data is delivered in place of a live scrape */
 export interface RecalledEvent {
   url: string;
@@ -355,6 +366,20 @@ export interface StatsResponse {
   recallRate: number;
   learned: number;
   period: string;
+  /** The AI add-on in effect ("none" on a free plan). */
+  aiAddon?: "none" | "small" | "medium" | "large";
+  limits?: {
+    /** Scrapers within the plan per billing period. */
+    scraperCap?: number;
+    [key: string]: unknown;
+  };
+  account?: {
+    /** Scrapers active this billing period. */
+    scrapers?: number;
+    /** Active scrapers beyond `scraperCap`. */
+    scrapersOverPlan?: number;
+    [key: string]: unknown;
+  };
 }
 
 /** Result of a recall */
@@ -363,6 +388,12 @@ export interface RecallResult {
   data?: LearnedData;
   // Note: No learnedAt
   fallback?: boolean; // True if circuit breaker triggered fallback
+  /**
+   * With `fallback`: the API refused this recall (a monthly limit, this
+   * scraper's budget, or a rate limit) rather than being unreachable. The page
+   * is fetched live.
+   */
+  refused?: true;
 }
 
 /** Response from a natural-language ask, answered from everything the account has learned */
@@ -447,8 +478,18 @@ export interface AskResponse {
    * `answer`, the `sources` are still returned, and `code` says why.
    */
   fallback?: "busy" | "unavailable" | "provider_error";
-  /** With `fallback: "provider_error"`: why your linked model didn't answer. */
-  code?: "BYOK_KEY_INVALID" | "BYOK_PROVIDER_BUSY" | "BYOK_PROVIDER_FAILED";
+  /**
+   * With `fallback: "provider_error"`: why your linked model didn't answer
+   * (`BYOK_*`). With `status: "rejected"`: the API's reason, when it sent one,
+   * e.g. `ASK_CAP_EXCEEDED` (the account's Ask credits, or this scraper's Ask
+   * budget, are used up for this billing period).
+   */
+  code?:
+    | "BYOK_KEY_INVALID"
+    | "BYOK_PROVIDER_BUSY"
+    | "BYOK_PROVIDER_FAILED"
+    | "ASK_CAP_EXCEEDED"
+    | (string & {});
 }
 
 /** Circuit breaker states */

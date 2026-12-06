@@ -623,6 +623,22 @@ exception is [expired memory](#recall-at-enqueue-time-prerecall): a request
 that skipped its fetch at enqueue and whose remembered data is gone fails
 into your `failedRequestHandler` rather than disappearing silently.
 
+### Monthly limits and scraper budgets
+
+Reaching a limit never fails your crawl either. When the account's monthly
+recall limit is reached, recall pauses and pages are fetched normally; at the
+learning limit, learns pause and recall keeps working.
+
+**Scraper budgets.** You can give each named [scraper](#name-your-scraper-scraper)
+its own monthly recall, learn and Ask budget in the dashboard. When a scraper
+uses up its recall budget, recall pauses for that scraper only (its pages are
+fetched live) until the budget resets or the next run, and the run summary says
+`(this scraper's recall budget reached)`. A used-up learn budget pauses learns
+while recall keeps working. A refused `ask()` returns `status: "rejected"` with
+`code: "ASK_CAP_EXCEEDED"`. `crawler.fetchBrain.quotaState()` reports
+`recall_budget` or `learn_budget` (`recall_cap` / `learn_cap` for the
+account's limits). Other scrapers on the account are not affected.
+
 ## Change detection & drift
 
 FetchBrain can tell you when the pages you scrape change, and when your own

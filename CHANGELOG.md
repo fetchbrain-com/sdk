@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Scraper budgets: when a scraper's monthly recall or learn budget (set in the dashboard) is reached, the SDK logs
+  one warning per run, pauses recall (pages are fetched live) or learning (recall keeps working) for that scraper only,
+  and the run summary says `(this scraper's recall budget reached)`. Account limits keep their messages.
+- `quotaState()` can return `recall_budget` or `learn_budget`, and `onQuotaReached` listeners can receive them
+  (types `QuotaState`, `QuotaCap`).
+- A rejected `ask()` carries the API's reason in `code`, e.g. `ASK_CAP_EXCEEDED`.
+- `StatsResponse` types `aiAddon`, `limits.scraperCap`, `account.scrapers` and `account.scrapersOverPlan`.
+
+### Fixed
+- A request whose fetch was skipped at enqueue time is no longer failed when its recall is refused by a limit or a
+  rate limit: it is retried with a live fetch.
+
 ### Changed
 - Learns are batched for up to 1 s (was 50 ms) so each request carries more entries; the end of a run still sends pending learns at once. Recall batching is unchanged.
 

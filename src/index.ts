@@ -72,4 +72,6 @@ export type {
   RunStatus,
   UsageLimit,
   UsageWarning,
+  QuotaState,
+  QuotaCap,
 } from "./types";

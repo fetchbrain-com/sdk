@@ -17,6 +17,8 @@ import type {
   RunFlag,
   RunReport,
   UsageLimit,
+  QuotaState,
+  QuotaCap,
   UsageWarning,
 } from "./types";
 import { CircuitBreaker } from "./circuit-breaker";
@@ -122,6 +124,8 @@ class ApiError extends Error {
     public readonly retryAfterSec?: number,
     /** `details.resetsAt` (epoch ms): when the account's billing period renews. Only a valid future time. */
     public readonly resetsAtMs?: number,
+    /** `details.scope`: "scraper" when the refusal is this scraper's budget, not the account's limit. */
+    public readonly scope?: "scraper",
   ) {
     super(`API error: ${status} ${statusText}`);
     this.name = "ApiError";
@@ -136,6 +140,20 @@ export function parseResetsAt(v: unknown): number | undefined {
   if (typeof v !== "string") return undefined;
   const ms = Date.parse(v);
   return Number.isFinite(ms) && ms > Date.now() ? ms : undefined;
+}
+
+/** A recall the API refused (a monthly limit, a scraper budget, a rate limit), not an outage. */
+function isRecallRefusal(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  if (error.status === 429) return true;
+  return error.status === 403 && (error.code === "HARD_CAP_EXCEEDED" || error.serverError === "HARD_CAP_EXCEEDED");
+}
+
+/** "until 2026-12-31 (UTC)" from a budget refusal's resetsAt, or "for the rest of this run". */
+function budgetPauseText(resetsAtMs: number | undefined): string {
+  return resetsAtMs !== undefined
+    ? `until ${new Date(resetsAtMs).toISOString().slice(0, 10)} (UTC)`
+    : "for the rest of this run";
 }
 
 /** How each limit reads in the usage warning log line. */
@@ -272,7 +290,17 @@ export class FetchBrainClient {
    * beginRun() so each new run() tries once more (a plan can reset between runs).
    */
   private recallCapped = false;
-  private quotaListener: ((cap: "recall" | "learn") => void) | undefined;
+  /**
+   * This scraper's recall / learn budget answered a 403 with scope "scraper":
+   * that op pauses for this client until `resetsAt` (Infinity when the API sent
+   * none), or until the next run. Reset by beginRun(), like recallCapped.
+   */
+  private recallBudgetUntil = 0;
+  private learnBudgetUntil = 0;
+  /** Each budget warning is logged once per run. */
+  private recallBudgetWarned = false;
+  private learnBudgetWarned = false;
+  private quotaListener: ((cap: QuotaCap) => void) | undefined;
   /** Usage warnings seen this run (highest percent per limit); reset by beginRun(). */
   private runUsageWarnings = new Map<UsageLimit, UsageWarning>();
   private usageWarningListeners = new Set<(warning: UsageWarning) => void>();
@@ -352,23 +380,38 @@ export class FetchBrainClient {
 
   /** True when recalls must not reach the API right now (crawl continues without). */
   private recallBlocked(): boolean {
-    return this.recallCapped || this.isKeyRejected() || this.circuitBreaker.isOpen();
+    return this.recallPaused() || this.isKeyRejected() || this.circuitBreaker.isOpen();
   }
 
-  /** Where the account stands against its limits: recall cap wins over learn cap. */
-  quotaState(): "ok" | "recall_cap" | "learn_cap" {
+  /** Recall is paused by a limit (the account's monthly limit or this scraper's budget). */
+  private recallPaused(): boolean {
+    return this.recallCapped || Date.now() < this.recallBudgetUntil;
+  }
+
+  /**
+   * Where this client stands against its limits. Recall wins over learn, and
+   * the account's limit over this scraper's budget.
+   */
+  quotaState(): QuotaState {
     if (this.recallCapped) return "recall_cap";
+    if (Date.now() < this.recallBudgetUntil) return "recall_budget";
     if (Date.now() < this.learnCapWarnedUntil) return "learn_cap";
+    if (Date.now() < this.learnBudgetUntil) return "learn_budget";
     return "ok";
   }
 
   /**
    * Start of a run(): the recall limit is retried once (plans can reset between
    * runs); if the API still answers HARD_CAP_EXCEEDED, recall stops again for
-   * that run. The learn cap is month-bound and keeps its own pause.
+   * that run. The learn cap is month-bound and keeps its own pause. Scraper
+   * budgets are retried too (the budget may have been raised in the dashboard).
    */
   beginRun(): void {
     this.recallCapped = false;
+    this.recallBudgetUntil = 0;
+    this.learnBudgetUntil = 0;
+    this.recallBudgetWarned = false;
+    this.learnBudgetWarned = false;
     this.runUsageWarnings.clear();
   }
 
@@ -422,11 +465,11 @@ export class FetchBrainClient {
   }
 
   /** Called (never throws into the caller) when a limit is first seen. Pass undefined to clear. */
-  onQuotaReached(listener: ((cap: "recall" | "learn") => void) | undefined): void {
+  onQuotaReached(listener: ((cap: QuotaCap) => void) | undefined): void {
     this.quotaListener = listener;
   }
 
-  private notifyQuota(cap: "recall" | "learn"): void {
+  private notifyQuota(cap: QuotaCap): void {
     try {
       this.quotaListener?.(cap);
     } catch (err) {
@@ -438,16 +481,31 @@ export class FetchBrainClient {
     return Date.now() < this.keyRejectedUntil;
   }
 
-  /** A 403 HARD_CAP_EXCEEDED on recall: warn once, pause recall for the run, tell the listener. */
+  /**
+   * A 403 HARD_CAP_EXCEEDED on recall: warn once, pause recall, tell the listener.
+   * The account's limit pauses recall for the run; this scraper's budget (scope
+   * "scraper") pauses it for this client until resetsAt or the next run.
+   */
   private noteRecallCap(error: unknown): void {
     if (
       !(error instanceof ApiError) ||
       error.status !== 403 ||
-      (error.code !== "HARD_CAP_EXCEEDED" && error.serverError !== "HARD_CAP_EXCEEDED") ||
-      this.recallCapped
+      (error.code !== "HARD_CAP_EXCEEDED" && error.serverError !== "HARD_CAP_EXCEEDED")
     ) {
       return;
     }
+    if (error.scope === "scraper") {
+      this.recallBudgetUntil = Math.max(this.recallBudgetUntil, error.resetsAtMs ?? Infinity);
+      if (this.recallBudgetWarned) return;
+      this.recallBudgetWarned = true;
+      this.logger.warn(
+        `Recall paused ${budgetPauseText(error.resetsAtMs)}: this scraper's monthly recall budget is reached; pages are fetched normally. ` +
+          "You can raise the scraper budget in the dashboard.",
+      );
+      this.notifyQuota("recall_budget");
+      return;
+    }
+    if (this.recallCapped) return;
     this.recallCapped = true;
     this.logger.warn("Monthly recall limit reached — recall is paused until your plan resets; pages are fetched normally.");
     this.notifyQuota("recall");
@@ -476,13 +534,13 @@ export class FetchBrainClient {
    */
   async recall(request: RawRequest): Promise<RecallResult> {
     if (this.recallBlocked()) {
-      return { known: false, fallback: true };
+      return this.recallPaused() ? { known: false, fallback: true, refused: true } : { known: false, fallback: true };
     }
     try {
       return await this.batcher.query(request);
     } catch (error) {
       this.logger.debug("Recall failed:", error);
-      return { known: false, fallback: true };
+      return isRecallRefusal(error) ? { known: false, fallback: true, refused: true } : { known: false, fallback: true };
     }
   }
 
@@ -535,7 +593,12 @@ export class FetchBrainClient {
     if (!this.config.learning) {
       return { status: "rejected", learned: 0 };
     }
-    if (this.isKeyRejected() || Date.now() < this.learnPausedUntil || this.circuitBreaker.isOpen()) {
+    if (
+      this.isKeyRejected() ||
+      Date.now() < this.learnPausedUntil ||
+      Date.now() < this.learnBudgetUntil ||
+      this.circuitBreaker.isOpen()
+    ) {
       return { status: "rejected", learned: 0 };
     }
     // Size is checked per page, before batching, so an oversized page is
@@ -653,6 +716,7 @@ export class FetchBrainClient {
           sources: [],
           status: "rejected",
           error: error.serverError ?? error.message,
+          ...(error.code ? { code: error.code } : {}),
         };
       }
       this.askCircuitBreaker.recordFailure();
@@ -764,7 +828,19 @@ export class FetchBrainClient {
       // already knows. Back-pressure is handled with a learn-only pause instead.
       if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
         this.noteRefusal(error);
-        if (error.code === "LEARN_CAP_EXCEEDED") {
+        if (error.code === "LEARN_CAP_EXCEEDED" && error.scope === "scraper") {
+          // This scraper's learn budget: learns pause for this client until
+          // resetsAt (or the next run); recall keeps working.
+          this.learnBudgetUntil = Math.max(this.learnBudgetUntil, error.resetsAtMs ?? Infinity);
+          if (!this.learnBudgetWarned) {
+            this.learnBudgetWarned = true;
+            this.logger.warn(
+              `Learning paused ${budgetPauseText(error.resetsAtMs)}: this scraper's monthly learn budget is reached; recall keeps working. ` +
+                "You can raise the scraper budget in the dashboard.",
+            );
+            this.notifyQuota("learn_budget");
+          }
+        } else if (error.code === "LEARN_CAP_EXCEEDED") {
           // The account's billing period renews at details.resetsAt; an API
           // that didn't send one (or an unusable one) means the 1st (UTC).
           const now = new Date();
@@ -1059,16 +1135,18 @@ export class FetchBrainClient {
         let serverError: string | undefined;
         let code: string | undefined;
         let resetsAtMs: number | undefined;
+        let scope: "scraper" | undefined;
         try {
           const errBody = (await readBody(response, (r) => r.json())) as {
             error?: unknown;
             code?: unknown;
-            details?: { code?: unknown; resetsAt?: unknown };
+            details?: { code?: unknown; resetsAt?: unknown; scope?: unknown };
           };
           if (typeof errBody.error === "string") serverError = errBody.error;
           const specific = errBody.details?.code ?? errBody.code;
           if (typeof specific === "string") code = specific;
           resetsAtMs = parseResetsAt(errBody.details?.resetsAt);
+          if (errBody.details?.scope === "scraper") scope = "scraper";
         } catch {
           // Non-JSON error body — no machine-readable code to carry.
         }
@@ -1079,6 +1157,7 @@ export class FetchBrainClient {
           code,
           parseRetryAfter(response.headers.get("Retry-After")),
           resetsAtMs,
+          scope,
         );
       }
 
