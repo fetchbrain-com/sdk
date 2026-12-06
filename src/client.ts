@@ -260,6 +260,11 @@ export const clipText = (v: unknown, max = 128): string =>
     .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, " ")
     .slice(0, max);
 
+/** Server-sent refusal codes are logged only in this shape. */
+const SAFE_REFUSAL_CODE = /^[A-Z0-9_]{1,40}$/;
+/** At most this many distinct learn refusal codes warn per run; the rest log at debug. */
+const MAX_LEARN_REFUSAL_WARNINGS = 20;
+
 export class FetchBrainClient {
   private config: Required<
     Omit<
@@ -446,7 +451,7 @@ export class FetchBrainClient {
 
   /** Warn once per run per refusal code; repeats go to debug. */
   private warnLearnRefusal(code: string, message: string): void {
-    if (this.learnRefusalsWarned.has(code)) {
+    if (this.learnRefusalsWarned.has(code) || this.learnRefusalsWarned.size >= MAX_LEARN_REFUSAL_WARNINGS) {
       this.logger.debug(message);
       return;
     }
@@ -917,7 +922,13 @@ export class FetchBrainClient {
         } else if (error.code === "ENTRY_TOO_LARGE") {
           this.warnLearnRefusal("ENTRY_TOO_LARGE", TOO_LARGE_WARNING);
         } else {
-          const code = error.code ?? String(error.status);
+          // The code comes from the server: echo it only when it looks like a code.
+          const code =
+            typeof error.code === "string" && SAFE_REFUSAL_CODE.test(error.code)
+              ? error.code
+              : error.status
+                ? String(error.status)
+                : "unknown";
           this.warnLearnRefusal(
             code,
             `Some learns were refused (${code}), so those pages will be fetched again on later runs.`,

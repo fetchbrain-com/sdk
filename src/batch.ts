@@ -17,7 +17,7 @@ const DEFAULT_RECALL_CONFIG: BatchConfig = {
 /**
  * During a crawler run, learns are sent in the background and each request
  * counts at least 10 toward the learn cap, so a longer window packs more entries
- * into each request. The run-end flush (forceFlush) does not wait for it.
+ * into each request. The run-end flush (forceFlush) does not wait for it and does not send during it.
  */
 const DEFAULT_LEARN_CONFIG: BatchConfig = {
   maxSize: 50,
@@ -342,13 +342,15 @@ export class LearnBatcher {
       const refused = new Map<number, string>();
       for (const item of Array.isArray(result?.rejected) ? result.rejected : []) {
         if (Number.isInteger(item?.index) && item.index >= 0 && item.index < batch.length) {
-          refused.set(item.index, item.code);
+          refused.set(item.index, typeof item.code === "string" ? item.code : "rejected");
         }
       }
       batch.forEach((r, i) => {
-        const code = refused.get(i);
-        if (code === undefined) r.resolve(result);
-        else r.resolve({ status: "rejected", learned: 0, errors: [code === "ENTRY_TOO_LARGE" ? "too_large" : code] });
+        if (!refused.has(i)) r.resolve(result);
+        else {
+          const code = refused.get(i)!;
+          r.resolve({ status: "rejected", learned: 0, errors: [code === "ENTRY_TOO_LARGE" ? "too_large" : code] });
+        }
       });
     } catch (error) {
       // Reject all pending requests
@@ -366,7 +368,17 @@ export class LearnBatcher {
     // Drain everything queued (possibly several batches) AND wait for flushes
     // started earlier — otherwise learns still in flight are lost at shutdown.
     while (this.queue.length > 0 || this.inFlight.size > 0) {
-      if (this.queue.length > 0) this.flush(true);
+      if (this.queue.length > 0 && this.isHeld()) {
+        // The API asked us to slow down: do not bypass its backoff. These learns
+        // are not sent (those pages are fetched again on later runs).
+        for (const r of this.queue.splice(0)) {
+          r.resolve({ status: "rejected", learned: 0, errors: ["rate_limited"] });
+        }
+        if (this.flushTimeout) {
+          clearTimeout(this.flushTimeout);
+          this.flushTimeout = null;
+        }
+      } else if (this.queue.length > 0) this.flush(true);
       await Promise.allSettled([...this.inFlight]);
     }
   }

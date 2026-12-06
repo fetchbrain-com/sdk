@@ -120,7 +120,7 @@ describe("batch timing", () => {
     }
   });
 
-  it("holds queued batches until the hold ends, then resumes; forceFlush does not wait it out", async () => {
+  it("holds queued batches until the hold ends, then resumes; forceFlush does not wait it out or bypass it", async () => {
     vi.useFakeTimers();
     try {
       let holdUntil = Date.now() + 10_000;
@@ -135,9 +135,10 @@ describe("batch timing", () => {
       await Promise.all(done);
 
       holdUntil = Date.now() + 60_000;
-      void b.learn(entry(3), { v: 3 });
-      await b.forceFlush(); // no timer advance: sent at once
-      expect(executor).toHaveBeenCalledTimes(3);
+      const third = b.learn(entry(3), { v: 3 });
+      await b.forceFlush(); // returns at once, sends nothing during the hold
+      expect(executor).toHaveBeenCalledTimes(2);
+      expect(await third).toMatchObject({ status: "rejected", errors: ["rate_limited"] });
     } finally {
       vi.useRealTimers();
     }
@@ -214,5 +215,32 @@ describe("learn latency", () => {
       vi.useRealTimers();
       vi.unstubAllGlobals();
     }
+  });
+
+  it("an entry listed in rejected without a code still resolves as rejected", async () => {
+    const executor = vi.fn(async () => ({ learned: 1, status: "partial" as const, rejected: [{ index: 0 }] as any }));
+    const b = new LearnBatcher(executor, { maxSize: 2, maxWait: 0 }, log);
+    const [a, c] = await Promise.all([b.learn({ url: "https://x/a" }, {}), b.learn({ url: "https://x/b" }, {})]);
+    expect(a).toEqual({ status: "rejected", learned: 0, errors: ["rejected"] });
+    expect(c.status).toBe("partial");
+  });
+
+  it("forceFlush during a hold sends nothing and resolves queued learns as rate_limited", async () => {
+    const executor = vi.fn(async () => ({ learned: 1, status: "success" as const }));
+    const b = new LearnBatcher(executor, { maxSize: 10, maxWait: 60_000 }, log, () => Date.now() + 60_000);
+    const p = b.learn({ url: "https://x/a" }, {});
+    await b.forceFlush();
+    expect(await p).toEqual({ status: "rejected", learned: 0, errors: ["rate_limited"] });
+    expect(executor).not.toHaveBeenCalled();
+    expect(b.getQueueSize()).toBe(0);
+  });
+
+  it("forceFlush outside a hold still sends queued learns", async () => {
+    const executor = vi.fn(async () => ({ learned: 1, status: "success" as const }));
+    const b = new LearnBatcher(executor, { maxSize: 10, maxWait: 60_000 }, log, () => 0);
+    const p = b.learn({ url: "https://x/a" }, {});
+    await b.forceFlush();
+    expect((await p).status).toBe("success");
+    expect(executor).toHaveBeenCalledTimes(1);
   });
 });

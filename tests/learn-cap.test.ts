@@ -309,4 +309,24 @@ describe("learn cap / learn 4xx handling", () => {
     for (let i = 0; i < 3; i++) await c.learn({ url: `https://p/${i}` }, { i });
     expect(c.getCircuitState()).toMatchObject({ state: "open" });
   });
+
+  it("a server refusal code that is not code-shaped is never echoed; the status is used", async () => {
+    api(() => new Response(JSON.stringify({ error: "x", code: "bad code <script>" + "x".repeat(200) }), { status: 400 }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const c = newClient();
+    await c.learn({ url: "https://p/1" }, {}).catch(() => {});
+    const text = warn.mock.calls.map((a) => a.join(" ")).join("\n");
+    expect(text).toContain("(400)");
+    expect(text).not.toContain("script");
+    expect(text).not.toContain("xxxx");
+  });
+
+  it("at most 20 distinct refusal codes warn per run", async () => {
+    let n = 0;
+    api(() => new Response(JSON.stringify({ error: "x", code: `CODE_${n++}` }), { status: 400 }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const c = newClient();
+    for (let i = 0; i < 25; i++) await c.learn({ url: `https://p/${i}` }, {}).catch(() => {});
+    expect(warn.mock.calls.filter((a) => a.join(" ").includes("were refused"))).toHaveLength(20);
+  });
 });

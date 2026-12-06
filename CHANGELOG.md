@@ -40,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dropped; recall keeps working.
 
 ### Fixed
+- At the end of a run, learns still queued while the API is rate limiting learning are no longer sent (they are not
+  learned and those pages are fetched again on later runs), so the run never waits on or bypasses the API's backoff.
 - A request whose fetch was skipped at enqueue time is no longer failed when its recall is refused by a limit or a
   rate limit: it is retried with a live fetch (so it needs a request retry left; see the README).
 
