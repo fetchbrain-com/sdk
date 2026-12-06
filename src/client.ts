@@ -46,7 +46,7 @@ const MAX_BULK_ITEMS = 90;
 const KEY_REJECTED_PAUSE_MS = 60_000;
 const BULK_RECALL_CONCURRENCY = 5; // Chunks in flight at once — caps enqueue latency for huge seed lists without stampeding the API
 const MAX_LEARN_ENTRIES = 50; // API's MAX_ENTRIES_PER_REQUEST for /v1/learn
-const MAX_LEARN_DATA_BYTES = 100 * 1024; // API's per-entry cap (JSON length of data)
+const MAX_LEARN_DATA_BYTES = 50 * 1024; // Largest per-entry cap of any plan (JSON length of data); the free plan's is 20 KB
 
 /**
  * A 4xx is the API refusing THIS request (hard cap, bad input, auth), not the
@@ -544,7 +544,8 @@ export class FetchBrainClient {
     // are kept or refused together: learning only the ones that fit would later
     // recall a listing with items missing and no sign that anything is.
     const processed = this.extractForLearning(data);
-    if (JSON.stringify(processed).length > MAX_LEARN_DATA_BYTES) {
+    // UTF-8 bytes, the unit the API enforces, not characters.
+    if (new TextEncoder().encode(JSON.stringify(processed)).length > MAX_LEARN_DATA_BYTES) {
       const message =
         `A page's data is over the ${MAX_LEARN_DATA_BYTES / 1024}KB learn limit, so it was not learned ` +
         "and will be fetched again on later runs. Use extractForLearning to keep only the fields you need.";

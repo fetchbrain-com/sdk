@@ -123,7 +123,7 @@ describe("multi-item pages", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(api.impl as any);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
-    // 100 records of ~1.5KB: each fits the 100KB limit alone, the page does not.
+    // 100 records of ~1.5KB: each fits the 50KB limit alone, the page does not.
     const c = crawler(async ({ request, pushData }: any) => {
       if (request.uniqueKey === "small-1") return pushData({ ok: true });
       for (let i = 0; i < 100; i++) await pushData({ i, blob: "x".repeat(1500) });

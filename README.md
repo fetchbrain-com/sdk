@@ -538,10 +538,10 @@ unreachable.
   falls behind, a handler waits briefly (at most 5s, counted toward Crawlee's
   `requestHandlerTimeoutSecs`) for learns to catch up;
   past that the page is not learned, and the crawl carries on.
-- A page's data is learned whole or not at all, up to **100KB** (after
-  `extractForLearning`). A page over the limit is not learned and is fetched
+- A page's data is learned whole or not at all, up to **50KB** (20KB on the free plan,
+  after `extractForLearning`). A page over the limit is not learned and is fetched
   again on later runs; the SDK warns the first time. A listing of many records
-  can pass 100KB even when each record is small — use `extractForLearning` to
+  can pass 50KB even when each record is small — use `extractForLearning` to
   keep only the fields you need.
 - The run summary's `learned` counts only records from learns the API accepted.
 

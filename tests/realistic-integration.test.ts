@@ -164,7 +164,7 @@ function createFakeApi(): FakeApi {
           );
           continue;
         }
-        if (JSON.stringify(entry.data).length > 100 * 1024) {
+        if (JSON.stringify(entry.data).length > 50 * 1024) {
           validationErrors.push(
             `Invalid entry for ${entry.request.url}: data too large`,
           );

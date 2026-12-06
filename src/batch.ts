@@ -3,7 +3,7 @@ import type { BatchConfig, LearnedData, RecallResult, Logger, LearnResponse, Raw
 /**
  * Learns are sent in the background, so nothing ties their rate to the crawl's
  * own concurrency. These caps keep a slow API from piling up open requests
- * (each up to 50 entries x 100KB) and unbounded memory in the scraper.
+ * (each up to 50 entries x 50KB) and unbounded memory in the scraper.
  */
 export const MAX_CONCURRENT_LEARN_FLUSHES = 3;
 export const MAX_QUEUED_LEARNS = 500;
