@@ -187,13 +187,17 @@ export class LearnBatcher {
   private runActive = false;
   /** Epoch ms until which queued batches are held (e.g. the API asked to slow down). */
   private holdUntil: () => number;
+  /** Called with the number of queued learns dropped at run end during a hold. */
+  private onHeldDrop: (count: number) => void;
 
   constructor(
     executor: LearnBatchExecutor,
     config: Partial<BatchConfig> = {},
     logger: Logger,
     holdUntil: () => number = () => 0,
+    onHeldDrop: (count: number) => void = () => {},
   ) {
+    this.onHeldDrop = onHeldDrop;
     this.executor = executor;
     this.config = { ...DEFAULT_LEARN_CONFIG, ...config };
     this.logger = logger;
@@ -342,7 +346,7 @@ export class LearnBatcher {
       const refused = new Map<number, string>();
       for (const item of Array.isArray(result?.rejected) ? result.rejected : []) {
         if (Number.isInteger(item?.index) && item.index >= 0 && item.index < batch.length) {
-          refused.set(item.index, typeof item.code === "string" ? item.code : "rejected");
+          refused.set(item.index, typeof item.code === "string" && /^[A-Z0-9_]{1,40}$/.test(item.code) ? item.code : "rejected");
         }
       }
       batch.forEach((r, i) => {
@@ -371,9 +375,12 @@ export class LearnBatcher {
       if (this.queue.length > 0 && this.isHeld()) {
         // The API asked us to slow down: do not bypass its backoff. These learns
         // are not sent (those pages are fetched again on later runs).
-        for (const r of this.queue.splice(0)) {
+        const dropped = this.queue.splice(0);
+        for (const r of dropped) {
           r.resolve({ status: "rejected", learned: 0, errors: ["rate_limited"] });
         }
+        for (const wake of this.roomWaiters.splice(0, dropped.length)) wake();
+        this.onHeldDrop(dropped.length);
         if (this.flushTimeout) {
           clearTimeout(this.flushTimeout);
           this.flushTimeout = null;

@@ -329,4 +329,24 @@ describe("learn cap / learn 4xx handling", () => {
     for (let i = 0; i < 25; i++) await c.learn({ url: `https://p/${i}` }, {}).catch(() => {});
     expect(warn.mock.calls.filter((a) => a.join(" ").includes("were refused"))).toHaveLength(20);
   });
+
+  it("the SDK's own codes still warn once after 20 server codes", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-22T10:00:00Z"));
+    let n = 0;
+    api(() =>
+      n < 20
+        ? new Response(JSON.stringify({ error: "x", code: `CODE_${n++}` }), { status: 400 })
+        : new Response(JSON.stringify({ error: "slow", code: "RATE_LIMITED" }), { status: 429, headers: { "Retry-After": "1" } }),
+    );
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const c = newClient();
+    for (let i = 0; i < 22; i++) {
+      const p = c.learn({ url: `https://p/${i}` }, {}).catch(() => {});
+      await vi.advanceTimersByTimeAsync(2_000);
+      await p;
+    }
+    expect(warn.mock.calls.filter((a) => a.join(" ").includes("rate limited"))).toHaveLength(1);
+    vi.useRealTimers();
+  });
 });

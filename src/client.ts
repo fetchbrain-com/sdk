@@ -307,6 +307,7 @@ export class FetchBrainClient {
   private keyRejectedWarned = false;
   /** Learn refusal codes already warned about this run (one warning per code); reset by beginRun(). */
   private learnRefusalsWarned = new Set<string>();
+  private serverRefusalCodes = new Set<string>();
   /** Warn about the learn cap once per pause, independent of the pause state. */
   private learnCapWarnedUntil = 0;
   /**
@@ -401,6 +402,11 @@ export class FetchBrainClient {
       clampBatch(this.config.batch, MAX_LEARN_ENTRIES),
       this.logger,
       () => this.learnRateLimitedUntil,
+      (n) =>
+        this.warnLearnRefusal(
+          "RATE_LIMITED_UNSENT",
+          `${n} learns were not sent because the service asked to slow down; those pages will be fetched again on later runs.`,
+        ),
     );
   }
 
@@ -439,6 +445,7 @@ export class FetchBrainClient {
     this.recallBudgetWarned = false;
     this.learnBudgetWarned = false;
     this.learnRefusalsWarned.clear();
+    this.serverRefusalCodes.clear();
     this.runUsageWarnings.clear();
     // Learns wait up to the full batch window while a crawler runs.
     this.learnBatcher.setRunActive(true);
@@ -450,11 +457,16 @@ export class FetchBrainClient {
   }
 
   /** Warn once per run per refusal code; repeats go to debug. */
-  private warnLearnRefusal(code: string, message: string): void {
-    if (this.learnRefusalsWarned.has(code) || this.learnRefusalsWarned.size >= MAX_LEARN_REFUSAL_WARNINGS) {
+  private warnLearnRefusal(code: string, message: string, serverCode = false): void {
+    // Only server-supplied codes count against the cap; the SDK's own codes always warn once.
+    if (
+      this.learnRefusalsWarned.has(code) ||
+      (serverCode && this.serverRefusalCodes.size >= MAX_LEARN_REFUSAL_WARNINGS)
+    ) {
       this.logger.debug(message);
       return;
     }
+    if (serverCode) this.serverRefusalCodes.add(code);
     this.learnRefusalsWarned.add(code);
     this.logger.warn(message);
   }
@@ -932,6 +944,7 @@ export class FetchBrainClient {
           this.warnLearnRefusal(
             code,
             `Some learns were refused (${code}), so those pages will be fetched again on later runs.`,
+            true,
           );
         }
         throw error;

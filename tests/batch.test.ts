@@ -243,4 +243,23 @@ describe("learn latency", () => {
     expect((await p).status).toBe("success");
     expect(executor).toHaveBeenCalledTimes(1);
   });
+
+  it("a rejected entry's odd code becomes 'rejected'", async () => {
+    const executor = vi.fn(async () => ({ learned: 0, status: "partial" as const, rejected: [{ index: 0, code: "bad <code>" }] as any }));
+    const b = new LearnBatcher(executor, { maxSize: 1, maxWait: 0 }, log);
+    expect(await b.learn({ url: "https://x/a" }, {})).toMatchObject({ errors: ["rejected"] });
+  });
+
+  it("forceFlush during a hold wakes room waiters and reports the drop once", async () => {
+    const executor = vi.fn(async () => ({ learned: 1, status: "success" as const }));
+    const onDrop = vi.fn();
+    const b = new LearnBatcher(executor, { maxSize: 1000, maxWait: 60_000 }, log, () => Date.now() + 60_000, onDrop);
+    for (let i = 0; i < 500; i++) void b.learn({ url: `https://x/${i}` }, {});
+    expect(b.isBacklogFull()).toBe(true);
+    const waiter = b.waitForRoom(30_000);
+    await b.forceFlush();
+    expect(await waiter).toBe(true);
+    expect(onDrop).toHaveBeenCalledTimes(1);
+    expect(onDrop).toHaveBeenCalledWith(500);
+  });
 });
