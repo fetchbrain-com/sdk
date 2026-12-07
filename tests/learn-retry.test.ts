@@ -4,7 +4,7 @@
  * breaker shared with recall (2026-11-28 load test: one paused storage shard
  * timed out a run's ~3 in-flight learns at once and opened the breaker).
  */
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { FetchBrainClient, learnRetryDelayMs } from "../src/client";
 
 function api(learnResponses: Array<() => Response>) {
@@ -27,6 +27,7 @@ const unavailable = () => new Response(JSON.stringify({ error: "busy" }), { stat
 const newClient = () => new FetchBrainClient({ apiKey: "fb_test_1", baseUrl: "http://x", batch: { maxSize: 1, maxWait: 0 } });
 
 describe("learn retry", () => {
+  beforeEach(() => vi.spyOn(console, "warn").mockImplementation(() => {}));
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();

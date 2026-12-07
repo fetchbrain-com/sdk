@@ -16,6 +16,10 @@ import type {
   DriftItem,
   RunFlag,
   RunReport,
+  UsageLimit,
+  QuotaState,
+  QuotaCap,
+  UsageWarning,
 } from "./types";
 import { CircuitBreaker } from "./circuit-breaker";
 import { RequestBatcher, LearnBatcher } from "./batch";
@@ -44,7 +48,17 @@ const MAX_BULK_ITEMS = 90;
 const KEY_REJECTED_PAUSE_MS = 60_000;
 const BULK_RECALL_CONCURRENCY = 5; // Chunks in flight at once — caps enqueue latency for huge seed lists without stampeding the API
 const MAX_LEARN_ENTRIES = 50; // API's MAX_ENTRIES_PER_REQUEST for /v1/learn
-const MAX_LEARN_DATA_BYTES = 100 * 1024; // API's per-entry cap (JSON length of data)
+const MAX_LEARN_DATA_BYTES = 50 * 1024; // Largest per-entry cap of any plan (UTF-8 bytes of the data's JSON); the API enforces each plan's own
+/** Learn rate limit without a usable Retry-After: the API's rate window is 10 s. */
+const LEARN_RATE_LIMIT_PAUSE_SEC = 10;
+/** Longest hold on queued learns after a rate limit, whatever Retry-After says. */
+const LEARN_RATE_LIMIT_MAX_SEC = 60;
+/** Longest learn-limit pause, whatever resetsAt says (a billing period is at most a month). */
+const MAX_LEARN_CAP_PAUSE_MS = 32 * 24 * 60 * 60 * 1000;
+/** One warning per run for every page refused as too large, whichever side refused it. */
+const TOO_LARGE_WARNING =
+  "Some pages were too large to learn (over 20 KB on the free plan, 50 KB on paid plans), so they were not learned " +
+  "and will be fetched again on later runs. Use extractForLearning to keep only the fields you need.";
 
 /**
  * A 4xx is the API refusing THIS request (hard cap, bad input, auth), not the
@@ -118,10 +132,70 @@ class ApiError extends Error {
     public readonly code?: string,
     /** Seconds from a `Retry-After` header, when the API sent one. */
     public readonly retryAfterSec?: number,
+    /** `details.resetsAt` (epoch ms): when the account's billing period renews. Only a valid future time. */
+    public readonly resetsAtMs?: number,
+    /** `details.scope`: "scraper" when the refusal is this scraper's budget, not the account's limit. */
+    public readonly scope?: "scraper",
   ) {
     super(`API error: ${status} ${statusText}`);
     this.name = "ApiError";
   }
+}
+
+/**
+ * A cap reply's `details.resetsAt` as epoch ms, or undefined when it is not
+ * an ISO string for a future time (never throws: an odd value falls back).
+ */
+export function parseResetsAt(v: unknown): number | undefined {
+  if (typeof v !== "string") return undefined;
+  const ms = Date.parse(v);
+  return Number.isFinite(ms) && ms > Date.now() ? ms : undefined;
+}
+
+/** A recall the API refused (a monthly limit, a scraper budget, a rate limit), not an outage. */
+function isRecallRefusal(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  if (error.status === 429) return true;
+  return error.status === 403 && (error.code === "HARD_CAP_EXCEEDED" || error.serverError === "HARD_CAP_EXCEEDED");
+}
+
+/** "until 2026-12-31 (UTC)" from a budget refusal's resetsAt, or "for the rest of this run". */
+function budgetPauseText(resetsAtMs: number | undefined): string {
+  return resetsAtMs !== undefined
+    ? `until ${new Date(resetsAtMs).toISOString().slice(0, 10)} (UTC)`
+    : "for the rest of this run";
+}
+
+/** How each limit reads in the usage warning log line and the run summary. */
+const USAGE_LIMIT_LABELS: Record<UsageLimit, string> = {
+  recalls: "recalls",
+  lookups: "recall lookups",
+  learns: "learns",
+  askCredits: "Ask credits",
+  askPages: "pages Ask can read",
+  analyticsEvents: "analytics events",
+};
+
+/** A limit's product name ("Ask credits" for `askCredits`); never throws. */
+export function usageLimitLabel(limit: UsageLimit): string {
+  return Object.prototype.hasOwnProperty.call(USAGE_LIMIT_LABELS, limit) ? USAGE_LIMIT_LABELS[limit] : String(limit);
+}
+
+/**
+ * `X-FB-Usage-Warning` (`recalls=82,learns=91`) as [limit, percent] pairs.
+ * Entries that aren't a known limit with a whole percent from 80 to 1000 are
+ * dropped, so a malformed header yields nothing. Never throws.
+ */
+export function parseUsageWarningHeader(header: string | null): Array<[UsageLimit, number]> {
+  if (!header) return [];
+  const out: Array<[UsageLimit, number]> = [];
+  for (const part of header.split(",")) {
+    const m = /^\s*([A-Za-z]+)=(\d{1,4})\s*$/.exec(part);
+    if (!m || !Object.prototype.hasOwnProperty.call(USAGE_LIMIT_LABELS, m[1])) continue;
+    const percent = Number(m[2]);
+    if (percent >= 80 && percent <= 1000) out.push([m[1] as UsageLimit, percent]);
+  }
+  return out;
 }
 
 /** 4xx replies that mean this exact batch can never be accepted; any other 4xx is retried. */
@@ -186,6 +260,11 @@ export const clipText = (v: unknown, max = 128): string =>
     .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, " ")
     .slice(0, max);
 
+/** Server-sent refusal codes are logged only in this shape. */
+const SAFE_REFUSAL_CODE = /^[A-Z0-9_]{1,40}$/;
+/** At most this many distinct learn refusal codes warn per run; the rest log at debug. */
+const MAX_LEARN_REFUSAL_WARNINGS = 20;
+
 export class FetchBrainClient {
   private config: Required<
     Omit<
@@ -210,9 +289,14 @@ export class FetchBrainClient {
   private logger: Logger;
   /**
    * Epoch ms until which learns are paused after the API reported the monthly
-   * learn cap — the start of the next UTC month, when the cap resets. 0 = not paused.
+   * learn cap — when the billing period renews. 0 = not paused.
    */
   private learnPausedUntil = 0;
+  /**
+   * Epoch ms until which queued learns are held after a learn rate limit (429).
+   * New learns still queue; the batches are sent once the hold ends.
+   */
+  private learnRateLimitedUntil = 0;
   /**
    * Set by a 401 (key invalid or revoked): calls answer locally until then
    * instead of each paying a failing round-trip. A pause, not a permanent stop:
@@ -221,8 +305,9 @@ export class FetchBrainClient {
    */
   private keyRejectedUntil = 0;
   private keyRejectedWarned = false;
-  /** The oversized-page warning is shown once per client, then logged at debug. */
-  private warnedOversizeLearn = false;
+  /** Learn refusal codes already warned about this run (one warning per code); reset by beginRun(). */
+  private learnRefusalsWarned = new Set<string>();
+  private serverRefusalCodes = new Set<string>();
   /** Warn about the learn cap once per pause, independent of the pause state. */
   private learnCapWarnedUntil = 0;
   /**
@@ -231,7 +316,20 @@ export class FetchBrainClient {
    * beginRun() so each new run() tries once more (a plan can reset between runs).
    */
   private recallCapped = false;
-  private quotaListener: ((cap: "recall" | "learn") => void) | undefined;
+  /**
+   * This scraper's recall / learn budget answered a 403 with scope "scraper":
+   * that op pauses for this client until `resetsAt` (Infinity when the API sent
+   * none), or until the next run. Reset by beginRun(), like recallCapped.
+   */
+  private recallBudgetUntil = 0;
+  private learnBudgetUntil = 0;
+  /** Each budget warning is logged once per run. */
+  private recallBudgetWarned = false;
+  private learnBudgetWarned = false;
+  private quotaListener: ((cap: QuotaCap) => void) | undefined;
+  /** Usage warnings seen this run (highest percent per limit); reset by beginRun(). */
+  private runUsageWarnings = new Map<UsageLimit, UsageWarning>();
+  private usageWarningListeners = new Set<(warning: UsageWarning) => void>();
   /** Valid, normalized scraper name (option, else env var); undefined = default memory. */
   private scraperName: string | undefined;
   /** Change counts, accumulated once per learn HTTP batch (never per learn() promise). */
@@ -303,36 +401,131 @@ export class FetchBrainClient {
       (entries) => this.executeBatchLearn(entries),
       clampBatch(this.config.batch, MAX_LEARN_ENTRIES),
       this.logger,
+      () => this.learnRateLimitedUntil,
+      (n) =>
+        this.warnLearnRefusal(
+          "RATE_LIMITED_UNSENT",
+          `${n} learns were not sent because the service asked to slow down; those pages will be fetched again on later runs.`,
+        ),
     );
   }
 
   /** True when recalls must not reach the API right now (crawl continues without). */
   private recallBlocked(): boolean {
-    return this.recallCapped || this.isKeyRejected() || this.circuitBreaker.isOpen();
+    return this.recallPaused() || this.isKeyRejected() || this.circuitBreaker.isOpen();
   }
 
-  /** Where the account stands against its limits: recall cap wins over learn cap. */
-  quotaState(): "ok" | "recall_cap" | "learn_cap" {
+  /** Recall is paused by a limit (the account's monthly limit or this scraper's budget). */
+  private recallPaused(): boolean {
+    return this.recallCapped || Date.now() < this.recallBudgetUntil;
+  }
+
+  /**
+   * Where this client stands against its limits. Recall wins over learn, and
+   * the account's limit over this scraper's budget.
+   */
+  quotaState(): QuotaState {
     if (this.recallCapped) return "recall_cap";
+    if (Date.now() < this.recallBudgetUntil) return "recall_budget";
     if (Date.now() < this.learnCapWarnedUntil) return "learn_cap";
+    if (Date.now() < this.learnBudgetUntil) return "learn_budget";
     return "ok";
   }
 
   /**
    * Start of a run(): the recall limit is retried once (plans can reset between
    * runs); if the API still answers HARD_CAP_EXCEEDED, recall stops again for
-   * that run. The learn cap is month-bound and keeps its own pause.
+   * that run. The learn cap is month-bound and keeps its own pause. Scraper
+   * budgets are retried too (the budget may have been raised in the dashboard).
    */
   beginRun(): void {
     this.recallCapped = false;
+    this.recallBudgetUntil = 0;
+    this.learnBudgetUntil = 0;
+    this.recallBudgetWarned = false;
+    this.learnBudgetWarned = false;
+    this.learnRefusalsWarned.clear();
+    this.serverRefusalCodes.clear();
+    this.runUsageWarnings.clear();
+    // Learns wait up to the full batch window while a crawler runs.
+    this.learnBatcher.setRunActive(true);
+  }
+
+  /** End of a run(): learns outside a run are sent after a short window again. */
+  endRun(): void {
+    this.learnBatcher.setRunActive(false);
+  }
+
+  /** Warn once per run per refusal code; repeats go to debug. */
+  private warnLearnRefusal(code: string, message: string, serverCode = false): void {
+    // Only server-supplied codes count against the cap; the SDK's own codes always warn once.
+    if (
+      this.learnRefusalsWarned.has(code) ||
+      (serverCode && this.serverRefusalCodes.size >= MAX_LEARN_REFUSAL_WARNINGS)
+    ) {
+      this.logger.debug(message);
+      return;
+    }
+    if (serverCode) this.serverRefusalCodes.add(code);
+    this.learnRefusalsWarned.add(code);
+    this.logger.warn(message);
+  }
+
+  /**
+   * Call `listener` when the account reaches 80% or more of a monthly limit
+   * (recalls, recall lookups, learns, Ask credits, pages Ask can read,
+   * analytics events): each limit once per run. A listener that throws is
+   * ignored; it never breaks the crawl. Returns a function that removes it.
+   */
+  onUsageWarning(listener: (warning: UsageWarning) => void): () => void {
+    this.usageWarningListeners.add(listener);
+    return () => {
+      this.usageWarningListeners.delete(listener);
+    };
+  }
+
+  /** Limits at 80% or more seen this run, highest percent first (the run summary). */
+  usageWarnings(): UsageWarning[] {
+    return [...this.runUsageWarnings.values()].sort((a, b) => b.percent - a.percent);
+  }
+
+  /** A successful reply's usage warning header: log and notify each limit once per run. Never throws. */
+  private noteUsageWarning(headers: Headers): void {
+    try {
+      const pairs = parseUsageWarningHeader(headers.get("X-FB-Usage-Warning"));
+      if (pairs.length === 0) return;
+      const resetsMs = parseResetsAt(headers.get("X-FB-Usage-Resets-At"));
+      const resetsAt = resetsMs !== undefined ? new Date(resetsMs).toISOString() : undefined;
+      for (const [limit, percent] of pairs) {
+        const seen = this.runUsageWarnings.get(limit);
+        const warning: UsageWarning = { limit, percent, ...(resetsAt ? { resetsAt } : {}) };
+        if (seen) {
+          if (percent > seen.percent) this.runUsageWarnings.set(limit, { ...seen, percent });
+          continue;
+        }
+        this.runUsageWarnings.set(limit, warning);
+        this.logger.warn(
+          `${percent}% of this month's ${USAGE_LIMIT_LABELS[limit]} used` + (resetsAt ? ` (resets ${resetsAt.slice(0, 10)})` : ""),
+        );
+        for (const listener of this.usageWarningListeners) {
+          try {
+            listener({ ...warning });
+          } catch (err) {
+            this.logger.debug("Usage warning listener failed:", err);
+          }
+        }
+      }
+    } catch (err) {
+      this.logger.debug("Usage warning skipped:", err);
+    }
   }
 
   /** Called (never throws into the caller) when a limit is first seen. Pass undefined to clear. */
-  onQuotaReached(listener: ((cap: "recall" | "learn") => void) | undefined): void {
+  onQuotaReached(listener: ((cap: QuotaCap) => void) | undefined): void {
     this.quotaListener = listener;
   }
 
-  private notifyQuota(cap: "recall" | "learn"): void {
+  private notifyQuota(cap: QuotaCap): void {
     try {
       this.quotaListener?.(cap);
     } catch (err) {
@@ -344,16 +537,31 @@ export class FetchBrainClient {
     return Date.now() < this.keyRejectedUntil;
   }
 
-  /** A 403 HARD_CAP_EXCEEDED on recall: warn once, pause recall for the run, tell the listener. */
+  /**
+   * A 403 HARD_CAP_EXCEEDED on recall: warn once, pause recall, tell the listener.
+   * The account's limit pauses recall for the run; this scraper's budget (scope
+   * "scraper") pauses it for this client until resetsAt or the next run.
+   */
   private noteRecallCap(error: unknown): void {
     if (
       !(error instanceof ApiError) ||
       error.status !== 403 ||
-      (error.code !== "HARD_CAP_EXCEEDED" && error.serverError !== "HARD_CAP_EXCEEDED") ||
-      this.recallCapped
+      (error.code !== "HARD_CAP_EXCEEDED" && error.serverError !== "HARD_CAP_EXCEEDED")
     ) {
       return;
     }
+    if (error.scope === "scraper") {
+      this.recallBudgetUntil = Math.max(this.recallBudgetUntil, error.resetsAtMs ?? Infinity);
+      if (this.recallBudgetWarned) return;
+      this.recallBudgetWarned = true;
+      this.logger.warn(
+        `Recall paused ${budgetPauseText(error.resetsAtMs)}: this scraper's monthly recall budget is reached; pages are fetched normally. ` +
+          "You can raise the scraper budget in the dashboard.",
+      );
+      this.notifyQuota("recall_budget");
+      return;
+    }
+    if (this.recallCapped) return;
     this.recallCapped = true;
     this.logger.warn("Monthly recall limit reached — recall is paused until your plan resets; pages are fetched normally.");
     this.notifyQuota("recall");
@@ -382,13 +590,13 @@ export class FetchBrainClient {
    */
   async recall(request: RawRequest): Promise<RecallResult> {
     if (this.recallBlocked()) {
-      return { known: false, fallback: true };
+      return this.recallPaused() ? { known: false, fallback: true, refused: true } : { known: false, fallback: true };
     }
     try {
       return await this.batcher.query(request);
     } catch (error) {
       this.logger.debug("Recall failed:", error);
-      return { known: false, fallback: true };
+      return isRecallRefusal(error) ? { known: false, fallback: true, refused: true } : { known: false, fallback: true };
     }
   }
 
@@ -441,7 +649,12 @@ export class FetchBrainClient {
     if (!this.config.learning) {
       return { status: "rejected", learned: 0 };
     }
-    if (this.isKeyRejected() || Date.now() < this.learnPausedUntil || this.circuitBreaker.isOpen()) {
+    if (
+      this.isKeyRejected() ||
+      Date.now() < this.learnPausedUntil ||
+      Date.now() < this.learnBudgetUntil ||
+      this.circuitBreaker.isOpen()
+    ) {
       return { status: "rejected", learned: 0 };
     }
     // Size is checked per page, before batching, so an oversized page is
@@ -450,22 +663,23 @@ export class FetchBrainClient {
     // are kept or refused together: learning only the ones that fit would later
     // recall a listing with items missing and no sign that anything is.
     const processed = this.extractForLearning(data);
-    if (JSON.stringify(processed).length > MAX_LEARN_DATA_BYTES) {
-      const message =
-        `A page's data is over the ${MAX_LEARN_DATA_BYTES / 1024}KB learn limit, so it was not learned ` +
-        "and will be fetched again on later runs. Use extractForLearning to keep only the fields you need.";
-      if (this.warnedOversizeLearn) this.logger.debug(message);
-      else this.logger.warn(message);
-      this.warnedOversizeLearn = true;
+    // UTF-8 bytes, the unit the API enforces, not characters. A smaller plan
+    // limit is enforced by the API, per entry (see LearnBatcher).
+    if (Buffer.byteLength(JSON.stringify(processed), "utf8") > MAX_LEARN_DATA_BYTES) {
+      this.warnLearnRefusal("ENTRY_TOO_LARGE", TOO_LARGE_WARNING);
       return { status: "rejected", learned: 0, errors: ["too_large"] };
     }
     try {
-      return await this.learnBatcher.learn(request, processed);
+      const result = await this.learnBatcher.learn(request, processed);
+      if (result.errors?.includes("too_large")) this.warnLearnRefusal("ENTRY_TOO_LARGE", TOO_LARGE_WARNING);
+      return result;
     } catch (error) {
-      if (error instanceof ApiError && error.code === "LEARN_CAP_EXCEEDED") {
-        return { status: "rejected", learned: 0 };
+      // The batch's refusal was already reported once (executeBatchLearn), so
+      // each of its entries only logs at debug.
+      this.logger.debug("Learn not sent:", error);
+      if (error instanceof ApiError && error.code === "ENTRY_TOO_LARGE") {
+        return { status: "rejected", learned: 0, errors: ["too_large"] };
       }
-      this.logger.warn("Learn failed:", error);
       return { status: "rejected", learned: 0 };
     }
   }
@@ -558,6 +772,7 @@ export class FetchBrainClient {
           sources: [],
           status: "rejected",
           error: error.serverError ?? error.message,
+          ...(error.code ? { code: error.code } : {}),
         };
       }
       this.askCircuitBreaker.recordFailure();
@@ -636,6 +851,10 @@ export class FetchBrainClient {
   ): Promise<LearnResponse> {
     // Entries arrive already extracted and size-checked by learn().
     if (entries.length === 0) return { status: "rejected", learned: 0 };
+    // A limit reached after these were queued: the API would refuse them too.
+    if (Date.now() < this.learnPausedUntil || Date.now() < this.learnBudgetUntil) {
+      return { status: "rejected", learned: 0 };
+    }
 
     const request: LearnRequest = { entries };
 
@@ -669,26 +888,72 @@ export class FetchBrainClient {
       // already knows. Back-pressure is handled with a learn-only pause instead.
       if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
         this.noteRefusal(error);
-        if (error.code === "LEARN_CAP_EXCEEDED") {
-          const now = new Date();
-          const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
-          // Always extend (a shorter 429 pause may already be active).
-          this.learnPausedUntil = Math.max(this.learnPausedUntil, monthStart);
-          this.notifyQuota("learn");
-          if (this.learnCapWarnedUntil < monthStart) {
-            this.learnCapWarnedUntil = monthStart;
+        if (error.code === "LEARN_CAP_EXCEEDED" && error.scope === "scraper") {
+          // This scraper's learn budget: learns pause for this client until
+          // resetsAt (or the next run); recall keeps working.
+          this.learnBudgetUntil = Math.max(this.learnBudgetUntil, error.resetsAtMs ?? Infinity);
+          if (!this.learnBudgetWarned) {
+            this.learnBudgetWarned = true;
             this.logger.warn(
-              "FetchBrain monthly learning limit reached — learning is paused until the 1st (UTC); recall keeps working.",
+              `Learning paused ${budgetPauseText(error.resetsAtMs)}: this scraper's monthly learn budget is reached; recall keeps working. ` +
+                "You can raise the scraper budget in the dashboard.",
+            );
+            this.notifyQuota("learn_budget");
+          }
+        } else if (error.code === "LEARN_CAP_EXCEEDED") {
+          // The account's billing period renews at details.resetsAt; an API
+          // that didn't send one (or an unusable one) means the 1st (UTC).
+          const now = new Date();
+          const until = Math.min(
+            error.resetsAtMs ?? Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1),
+            now.getTime() + MAX_LEARN_CAP_PAUSE_MS,
+          );
+          // Always extend (an earlier pause may already be active).
+          this.learnPausedUntil = Math.max(this.learnPausedUntil, until);
+          this.notifyQuota("learn");
+          if (this.learnCapWarnedUntil < until) {
+            this.learnCapWarnedUntil = until;
+            this.logger.warn(
+              error.resetsAtMs !== undefined
+                ? `FetchBrain learning limit reached for this billing period — learning is paused until ${new Date(until).toISOString().slice(0, 10)} (UTC); recall keeps working.`
+                : "FetchBrain monthly learning limit reached — learning is paused until the 1st (UTC); recall keeps working.",
             );
           }
         } else if (error.status === 429) {
-          const waitMs = Math.min(Math.max(error.retryAfterSec ?? 30, 1), 3600) * 1000;
-          this.learnPausedUntil = Math.max(this.learnPausedUntil, Date.now() + waitMs);
-          this.logger.debug(`Learn rate-limited; pausing learns for ${waitMs / 1000}s`);
+          // Hold the queued batches for Retry-After (bounded), then resume. The
+          // entries of this batch are not learned.
+          const waitSec = Math.ceil(
+            Math.min(Math.max(error.retryAfterSec ?? LEARN_RATE_LIMIT_PAUSE_SEC, 1), LEARN_RATE_LIMIT_MAX_SEC),
+          );
+          this.learnRateLimitedUntil = Math.max(this.learnRateLimitedUntil, Date.now() + waitSec * 1000);
+          this.warnLearnRefusal(
+            "RATE_LIMITED",
+            `Learning is rate limited: queued learns wait ${waitSec}s, then resume; recall keeps working. ` +
+              "Pages refused meanwhile are fetched again on later runs.",
+          );
+        } else if (error.code === "ENTRY_TOO_LARGE") {
+          this.warnLearnRefusal("ENTRY_TOO_LARGE", TOO_LARGE_WARNING);
+        } else {
+          // The code comes from the server: echo it only when it looks like a code.
+          const code =
+            typeof error.code === "string" && SAFE_REFUSAL_CODE.test(error.code)
+              ? error.code
+              : error.status
+                ? String(error.status)
+                : "unknown";
+          this.warnLearnRefusal(
+            code,
+            `Some learns were refused (${code}), so those pages will be fetched again on later runs.`,
+            true,
+          );
         }
         throw error;
       }
       this.circuitBreaker.recordFailure();
+      this.warnLearnRefusal(
+        "unreachable",
+        "Some learns could not be sent (FetchBrain API unreachable), so those pages will be fetched again on later runs; your crawl continues.",
+      );
       throw error;
     }
   }
@@ -959,15 +1224,19 @@ export class FetchBrainClient {
       if (!response.ok) {
         let serverError: string | undefined;
         let code: string | undefined;
+        let resetsAtMs: number | undefined;
+        let scope: "scraper" | undefined;
         try {
           const errBody = (await readBody(response, (r) => r.json())) as {
             error?: unknown;
             code?: unknown;
-            details?: { code?: unknown };
+            details?: { code?: unknown; resetsAt?: unknown; scope?: unknown };
           };
           if (typeof errBody.error === "string") serverError = errBody.error;
           const specific = errBody.details?.code ?? errBody.code;
           if (typeof specific === "string") code = specific;
+          resetsAtMs = parseResetsAt(errBody.details?.resetsAt);
+          if (errBody.details?.scope === "scraper") scope = "scraper";
         } catch {
           // Non-JSON error body — no machine-readable code to carry.
         }
@@ -977,8 +1246,12 @@ export class FetchBrainClient {
           serverError,
           code,
           parseRetryAfter(response.headers.get("Retry-After")),
+          resetsAtMs,
+          scope,
         );
       }
+
+      this.noteUsageWarning(response.headers);
 
       if (extra?.lenientBody) {
         // Success is an empty body or a JSON object; anything else (HTML from a
@@ -1041,6 +1314,8 @@ export class FetchBrainClient {
    * Lets the crawler slow to the API's pace instead of queueing without limit.
    */
   async waitForLearnRoom(timeoutMs: number): Promise<boolean> {
+    // While learns are held, waiting would only stall handlers: answer at once.
+    if (this.learnBatcher.isHeld()) return !this.learnBatcher.isBacklogFull();
     return this.learnBatcher.waitForRoom(timeoutMs);
   }
 

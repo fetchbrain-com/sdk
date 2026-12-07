@@ -123,7 +123,7 @@ describe("multi-item pages", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(api.impl as any);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
-    // 100 records of ~1.5KB: each fits the 100KB limit alone, the page does not.
+    // 100 records of ~1.5KB: each fits the 50KB limit alone, the page does not.
     const c = crawler(async ({ request, pushData }: any) => {
       if (request.uniqueKey === "small-1") return pushData({ ok: true });
       for (let i = 0; i < 100; i++) await pushData({ i, blob: "x".repeat(1500) });
@@ -135,7 +135,7 @@ describe("multi-item pages", () => {
     ]);
 
     expect(api.learns().map((e: any) => e.request.uniqueKey)).toEqual(["small-1"]);
-    const warnings = warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("learn limit"));
+    const warnings = warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("too large to learn"));
     expect(warnings).toHaveLength(1);
     const summary = info.mock.calls.map((c) => String(c[0])).find((m) => m.includes("Finished!"));
     expect(summary).toMatch(/learned: 1,/); // the small page only — not 201

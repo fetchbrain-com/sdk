@@ -75,12 +75,12 @@ describe("high-volume client behaviour", () => {
     expect(c.getCircuitState().state).toBe("open");
   });
 
-  it("drops a learn entry over the API's 100KB cap instead of losing the whole batch", async () => {
+  it("drops a learn entry over the 50KB cap instead of losing the whole batch", async () => {
     const calls = stubApi((_p, body) =>
       new Response(JSON.stringify({ learned: body.entries.length, status: "success" }), { status: 201 }),
     );
     const c = new FetchBrainClient({ apiKey: "fb_t", baseUrl: "http://x", batch: { maxSize: 3, maxWait: 5 } });
-    const big = { blob: "x".repeat(101 * 1024) };
+    const big = { blob: "x".repeat(51 * 1024) };
     await Promise.all([
       c.learn({ url: "https://p/a" }, { a: 1 }),
       c.learn({ url: "https://p/big" }, big),
@@ -88,6 +88,28 @@ describe("high-volume client behaviour", () => {
     ]);
     const sent = calls.filter((x) => x.path === "/v1/learn").flatMap((x) => x.body.entries);
     expect(sent.map((e: any) => e.request.url).sort()).toEqual(["https://p/a", "https://p/b"]);
+  });
+});
+
+describe("learn size limit is measured in UTF-8 bytes", () => {
+  beforeEach(() => vi.spyOn(console, "warn").mockImplementation(() => {}));
+  afterEach(() => vi.restoreAllMocks());
+  it("refuses multi-byte data under 50K characters but over 50KB; takes ASCII just under the limit", async () => {
+    const calls = stubApi((_p, body) =>
+      new Response(JSON.stringify({ learned: body.entries.length, status: "success" }), { status: 201 }),
+    );
+    const c = new FetchBrainClient({ apiKey: "fb_t", baseUrl: "http://x", batch: { maxSize: 2, maxWait: 5 } });
+    const multi = { blob: "é".repeat(30 * 1024) }; // 30,720 characters, ~60KB
+    expect(JSON.stringify(multi).length).toBeLessThan(50 * 1024);
+    const edge = { blob: "x".repeat(50 * 1024 - 12) }; // JSON is 50KB - 1 byte
+    const [m, e] = await Promise.all([
+      c.learn({ url: "https://p/multi" }, multi),
+      c.learn({ url: "https://p/edge" }, edge),
+    ]);
+    expect(m.status).toBe("rejected");
+    expect(e.status).not.toBe("rejected");
+    const sent = calls.filter((x) => x.path === "/v1/learn").flatMap((x) => x.body.entries);
+    expect(sent.map((x: any) => x.request.url)).toEqual(["https://p/edge"]);
   });
 });
 
