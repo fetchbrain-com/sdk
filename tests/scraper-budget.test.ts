@@ -69,6 +69,10 @@ function createFakeApi(opts: { recall?: () => Refusal | undefined; learn?: () =>
   return { fetchImpl, recallCalls: () => recallCalls, learnCalls: () => learnCalls };
 }
 
+/** Test pages echo the path; escape it so the page can never carry markup. */
+const escapeHtml = (s: string) =>
+  s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
 let server: http.Server;
 let serverUrl: string;
 let pageHits: string[];
@@ -76,7 +80,7 @@ beforeAll(async () => {
   server = http.createServer((req, res) => {
     pageHits.push(req.url ?? "");
     res.setHeader("content-type", "text/html; charset=utf-8");
-    res.end(`<html><body><h1 id="t">live-${req.url}</h1></body></html>`);
+    res.end(`<html><body><h1 id="t">live-${escapeHtml(req.url ?? "")}</h1></body></html>`);
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   serverUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
