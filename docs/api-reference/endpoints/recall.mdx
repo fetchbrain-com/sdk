@@ -107,6 +107,20 @@ distinct `uniqueKey` per resource so each is remembered separately. When
 | `known[].data` | object | The remembered data FetchBrain returned  |
 | `unknown`      | array  | The `ref`s FetchBrain does not yet know    |
 
+## Monthly limits
+
+Each plan has two recall limits per account, and both reset on your billing date
+(for Free accounts, the day of the month you signed up):
+
+- **Known recalls**: the plan's quota. Every known item counts.
+- **Recall lookups**: every item you send, known or unknown, up to twice the
+  quota. This stops a loop of never-seen URLs from running forever.
+
+When either limit is reached, the request returns `403 FORBIDDEN` with
+`details.code = "HARD_CAP_EXCEEDED"` and `details.resetsAt`. For the lookup
+limit, `details.kind` is `"lookups"`. The SDK logs one warning, pauses recall for
+the rest of the run, and fetches pages as usual, so your crawl keeps running.
+
 ## Examples
 
 <CodeGroup>
