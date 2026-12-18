@@ -9,8 +9,11 @@ export default defineConfig({
     include: ['src/**/*.test.ts', 'tests/**/*.test.ts'],
     coverage: {
       provider: 'v8',
-      reporter: ['text', 'json', 'html'],
-      exclude: ['node_modules', 'dist', 'src/mock/**'],
+      include: ['src/**/*.ts'],
+      reporter: ['text-summary', 'json-summary', 'html'],
+      exclude: ['src/**/*.test.ts', 'src/**/*.d.ts', 'src/mock/**'],
+      // Measured 2026-12-18: 96% lines / 89% branches. Keep the floor just below.
+      thresholds: { lines: 95, statements: 95, functions: 95, branches: 88 },
     },
   },
 });
