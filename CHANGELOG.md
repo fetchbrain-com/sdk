@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-12-19
+
+### Added
+- A paused learn is retried once at the start of each `run()`. When the account's learning limit was reached, learning
+  stays paused for the rest of a run, but the next run sends one learn first: if the limit was raised (an upgrade or a
+  top-up bought in the dashboard) learning resumes at once instead of waiting for the billing period to renew; if it is
+  still reached, learning stays paused until the renewal date.
+
+### Changed
+- The learning-limit warning now says learning also resumes when you upgrade or buy a top-up in the dashboard.
+
 ## [0.16.0] - 2026-12-07
 
 ### Added
