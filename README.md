@@ -606,12 +606,13 @@ Learned (inside a request handler, while `crawler.run()` is running):
   (apify 3), `crawler.pushData()` and
   `(await Dataset.open()).pushData()` — all write to the crawler's default
   dataset. Each record is learned once, however it was pushed.
-- Named datasets listed in `datasets`, e.g. `(await Dataset.open("products")).pushData()`.
-  The SDK opens each listed dataset when the run starts.
+- Named datasets listed in `datasets` (matched by name or id when you push), e.g.
+  `(await Dataset.open("products")).pushData()` or `context.pushData(data, "products")`.
 
 Not learned (still written to your dataset as usual):
 
-- Named datasets not listed in `datasets`.
+- Named datasets not listed in `datasets`. Without `captureDatasetPushes`,
+  `context.pushData(data, "name")` to a named dataset is never learned either.
 - Pushes from `failedRequestHandler` or `errorHandler` (a failed request is never
   learned), and pushes outside a request handler, such as after `run()` ends.
 - Recalled data you pushed with `context.brain.use()`.

@@ -92,7 +92,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   knownUrls.clear();
   // Fresh default dataset/queue and named datasets for the next test.
-  for (const name of [undefined, "other", "products"]) {
+  for (const name of [undefined, "other", "products", "never-pushed"]) {
     await (await Dataset.open(name)).drop();
   }
   for (const name of [undefined, "second"]) await (await RequestQueue.open(name)).drop();
@@ -254,6 +254,104 @@ describe("captureDatasetPushes", () => {
     expect(await datasetItems()).toEqual([{ via: "static" }]);
   });
 
+  it("stores context.pushData(x, name) in that dataset and does not learn it (option off)", { timeout: 30_000 }, async () => {
+    const crawler = enhanced(async ({ pushData }) => {
+      await pushData({ via: "named-ctx" }, "other");
+    });
+    await crawler.run([url("a")]);
+    expect(api.learnedItems()).toEqual([]);
+    expect(await datasetItems("other")).toEqual([{ via: "named-ctx" }]);
+    expect(await datasetItems()).toEqual([]);
+  });
+
+  it("stores context.pushData(x, unlisted) in that dataset and does not learn it (option on)", { timeout: 30_000 }, async () => {
+    const crawler = enhanced(async ({ pushData }) => {
+      await pushData({ via: "named-ctx" }, "other");
+    }, { captureDatasetPushes: true });
+    await crawler.run([url("a")]);
+    expect(api.learnedItems()).toEqual([]);
+    expect(await datasetItems("other")).toEqual([{ via: "named-ctx" }]);
+    expect(await datasetItems()).toEqual([]);
+  });
+
+  it("learns context.pushData(x, listed) once", { timeout: 30_000 }, async () => {
+    const crawler = enhanced(async ({ pushData }) => {
+      await pushData({ via: "products-ctx" }, "products");
+    }, { captureDatasetPushes: true, datasets: ["products"] });
+    await crawler.run([url("a")]);
+    expect(api.learnedItems()).toEqual([{ via: "products-ctx" }]);
+    expect(await datasetItems("products")).toEqual([{ via: "products-ctx" }]);
+  });
+
+  it("never opens a listed dataset that is never pushed to", { timeout: 30_000 }, async () => {
+    const opened: unknown[] = [];
+    const realOpen = Dataset.open.bind(Dataset);
+    vi.spyOn(Dataset, "open").mockImplementation(async (idOrName?: any, opts?: any) => {
+      opened.push(idOrName);
+      return realOpen(idOrName, opts);
+    });
+    const crawler = enhanced(async () => {
+      await Dataset.pushData({ via: "static" });
+    }, { captureDatasetPushes: true, datasets: ["never-pushed"] });
+    await crawler.run([url("a")]);
+    expect(opened).not.toContain("never-pushed");
+    expect(api.learnedItems()).toEqual([{ via: "static" }]);
+  });
+
+  it("does not learn SDK pushData() export records after brain.use()", { timeout: 30_000 }, async () => {
+    const u = url("known");
+    knownUrls.set(u, { via: "memory" });
+    let collected: unknown[] = ["unset"];
+    const crawler = enhanced(async ({ brain }) => {
+      await brain.use();
+      await fbPushData({ via: "export" }, Dataset);
+      collected = [...getCurrentContext()!.items];
+    }, { captureDatasetPushes: true, alwaysRun: true, changeDetection: { enabled: true } });
+    await crawler.run([u]);
+    expect(collected).toEqual([]);
+    expect(api.learnedItems()).toEqual([]);
+  });
+
+  it("removes the patch when run() throws", { timeout: 30_000 }, async () => {
+    const original = Dataset.prototype.pushData;
+    const base: any = new CheerioCrawler({ requestHandler: async () => {} });
+    let during: unknown;
+    // The crawler's own run fails (enhance wraps whatever run() it finds).
+    base.run = async () => {
+      during = Dataset.prototype.pushData;
+      throw new Error("run failed");
+    };
+    const crawler: any = FetchBrain.enhance(base, { apiKey: "fb_test_key", captureDatasetPushes: true });
+    await expect(crawler.run([url("a")])).rejects.toThrow("run failed");
+    expect(during).not.toBe(original);
+    expect(Dataset.prototype.pushData).toBe(original);
+  });
+
+  it("keeps capturing for a second opted-in crawler after the first finishes", { timeout: 30_000 }, async () => {
+    const original = Dataset.prototype.pushData;
+    let releaseSecond!: () => void;
+    const gate = new Promise<void>((r) => (releaseSecond = r));
+    const first = enhanced(async () => {
+      await Dataset.pushData({ via: "first" });
+    }, { captureDatasetPushes: true });
+    const second = enhanced(
+      async () => {
+        await gate; // runs after the first crawler's run() has ended
+        await Dataset.pushData({ via: "second" });
+      },
+      { captureDatasetPushes: true },
+      { requestQueue: await RequestQueue.open("second") },
+    );
+    const secondRun = second.run([url("b")]);
+    await first.run([url("a")]);
+    expect(Dataset.prototype.pushData).not.toBe(original);
+    releaseSecond();
+    await secondRun;
+    expect(Dataset.prototype.pushData).toBe(original);
+    expect(api.learnedItems()).toEqual(expect.arrayContaining([{ via: "first" }, { via: "second" }]));
+    expect(api.learnedItems()).toHaveLength(2);
+  });
+
   it("removes the patch once run() ends", { timeout: 30_000 }, async () => {
     const original = Dataset.prototype.pushData;
     let during: unknown;
@@ -269,6 +367,7 @@ describe("captureDatasetPushes", () => {
   it("leaves the dataset contents identical with the option on and off", { timeout: 60_000 }, async () => {
     const handler = async ({ pushData, request }: any) => {
       await pushData({ via: "context", u: request.url.length });
+      await pushData({ via: "context-named" }, "other");
       await Dataset.pushData([{ via: "static-1" }, { via: "static-2" }]);
       await (await Dataset.open("other")).pushData({ via: "named" });
     };
@@ -283,6 +382,7 @@ describe("captureDatasetPushes", () => {
     const on = await runWith(true);
     expect(on).toEqual(off);
     expect(off.main).toHaveLength(3);
+    expect(off.other).toEqual([{ via: "context-named" }, { via: "named" }]);
   });
 });
 
