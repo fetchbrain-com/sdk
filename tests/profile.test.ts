@@ -14,6 +14,12 @@ describe("ProfileAggregator", () => {
     expect(f["price.amount"]).toEqual({ filled: 1, type: "number" });
   });
 
+  it("counts NaN and Infinity as empty, as JSON sends them (null)", () => {
+    const a = mk();
+    a.add("p", [{ price: 1 }, { price: NaN }, { price: Infinity }, { price: -Infinity }]);
+    expect(fields(a, "p")!["price"]).toEqual({ filled: 1, type: "number" });
+  });
+
   it("stops at depth 3", () => {
     const a = mk();
     a.add("p", [{ a: { b: { c: { d: 1 } } } }]);

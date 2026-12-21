@@ -117,8 +117,10 @@ export function fieldSegment(key: string): string {
   return key;
 }
 
+// NaN and ±Infinity serialize to null in JSON, so they count as empty and untyped.
 function typeOf(v: unknown): string | null {
   if (v === null || v === undefined) return null;
+  if (typeof v === "number" && !Number.isFinite(v)) return null;
   if (Array.isArray(v)) return "array";
   const t = typeof v;
   return t === "string" || t === "number" || t === "boolean" || t === "object" ? t : null;
@@ -127,6 +129,7 @@ function typeOf(v: unknown): string | null {
 function isFilled(v: unknown): boolean {
   if (v === null || v === undefined) return false;
   if (typeof v === "string") return v.trim().length > 0;
+  if (typeof v === "number") return Number.isFinite(v);
   if (Array.isArray(v)) return v.length > 0;
   return true;
 }
