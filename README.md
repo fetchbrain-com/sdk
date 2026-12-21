@@ -603,7 +603,7 @@ const crawler = FetchBrain.enhance(new CheerioCrawler({ requestHandler }), {
 Learned (inside a request handler, while `crawler.run()` is running):
 
 - `context.pushData()`, the static `Dataset.pushData()`, `Actor.pushData()`
-  (apify 3, including with an event name), `crawler.pushData()` and
+  (apify 3), `crawler.pushData()` and
   `(await Dataset.open()).pushData()` — all write to the crawler's default
   dataset. Each record is learned once, however it was pushed.
 - Named datasets listed in `datasets`, e.g. `(await Dataset.open("products")).pushData()`.
@@ -799,7 +799,8 @@ When a run has late recalls, the summary line is followed by a tip such as:
 The tip is not shown on `retryOnBlocked` crawlers (their blocked-check needs
 the fetch, so those pages can't skip it) or when `preRecall` is `false`. A page counts as "pushed no data" when your handler pushed nothing
 through `context.pushData` or the SDK's `pushData` export (pages written
-straight to Crawlee's static `Dataset.pushData` are counted that way too), and
+straight to Crawlee's static `Dataset.pushData` are counted that way too, unless
+`captureDatasetPushes` is on), and
 retries count once per attempt. The report is sent with the same standard
 headers as every other call (see [What leaves your process](#what-leaves-your-process)). It is what powers the unhealthy-run warnings above. It is on by
 default; set `reportRuns: false` to
@@ -839,7 +840,9 @@ Recall and learn also send the request itself: the full URL (including
 query string), method, `uniqueKey`, label, string POST body, your
 `userData` (minus the SDK's own keys), and the request headers **except**
 `Authorization`, `Cookie` and `Set-Cookie`. Recall also sends your `memory`
-depth; learn also sends the record you pushed (after `extractForLearning`).
+depth; learn also sends the record you pushed (after `extractForLearning`) —
+with `captureDatasetPushes` on, that includes records pushed with the static
+`Dataset.pushData`, `Actor.pushData`, `crawler.pushData` and listed named datasets.
 
 With `refreshOnRebuild`, recall, learn, the run report and `ask()` also send a build ID: the
 value of the first environment variable whose name ends in `BUILD_ID`. This
