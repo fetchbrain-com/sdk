@@ -8,13 +8,20 @@ import { CheerioCrawler, Configuration } from "crawlee";
 import { FetchBrain } from "../src/enhance";
 import { splitErrors, mergeErrorCounts } from "../src/profile";
 
-function fakeApi() {
+function fakeApi(known = false) {
   const runReports: any[] = [];
   const learns: any[] = [];
   const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const path = new URL(typeof input === "string" ? input : input.toString()).pathname;
     const body = init?.body && typeof init.body === "string" ? JSON.parse(init.body) : undefined;
     if (path === "/v1/runs") runReports.push(body);
+    if (path === "/v1/recall") {
+      const refs: string[] = body.items.map((i: { ref: string }) => i.ref);
+      return new Response(
+        JSON.stringify(known ? { known: refs.map((ref) => ({ ref, data: { cached: 1 } })), unknown: [] } : { known: [], unknown: refs }),
+        { status: 200 },
+      );
+    }
     if (path === "/v1/learn") {
       learns.push(body);
       return new Response(JSON.stringify({ learned: body.entries.length, status: "success" }), { status: 200 });
@@ -42,20 +49,22 @@ afterEach(() => vi.restoreAllMocks());
 const storage = () => new Configuration({ persistStorage: false, purgeOnStart: true });
 type Rec = Record<string, unknown>;
 
-async function runPages(pages: Rec[][], extra: Record<string, unknown>) {
-  const api = fakeApi();
+async function runPages(pages: Rec[][], extra: Record<string, unknown>, opts: { known?: boolean; recall?: boolean; handler?: (ctx: any, i: number) => Promise<void> } = {}) {
+  const api = fakeApi(opts.known);
   vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);
   let i = 0;
   const crawler = new CheerioCrawler(
     {
-      requestHandler: async ({ pushData }) => {
-        await pushData(pages[i++]);
+      requestHandler: async (ctx) => {
+        const n = i++;
+        if (opts.handler) await opts.handler(ctx, n);
+        else await ctx.pushData(pages[n]);
       },
       maxRequestRetries: 0,
     },
     storage(),
   );
-  FetchBrain.enhance(crawler, { apiKey: "fb_test_key", recall: false, scraper: "shop", ...extra });
+  FetchBrain.enhance(crawler, { apiKey: "fb_test_key", recall: opts.recall ?? false, scraper: "shop", ...extra });
   await crawler.run(pages.map((_, n) => ({ url: `${base}/p${n}`, label: "DETAIL" })));
   return api;
 }
@@ -139,5 +148,34 @@ describe("isError in a crawl", () => {
   it("no isError: report has no errors field", { timeout: 30_000 }, async () => {
     const api = await runPages([[{ a: 1 }]], {});
     expect(api.runReports[0]).not.toHaveProperty("errors");
+  });
+
+  it("learning:false still counts error records and marks an all-error page failed", { timeout: 30_000 }, async () => {
+    const api = await runPages([[{ __err: true, type: "404" }]], { isError, errorKey, learning: false });
+    expect(api.learns).toHaveLength(0);
+    expect(api.runReports[0].errors).toEqual({ "404": 1 });
+    expect(Object.values(api.runReports[0].labels)[0]).toMatchObject({ failed: 1, empty: 0 });
+  });
+
+  it("a known page re-run with alwaysRun counts errors and is failed", { timeout: 30_000 }, async () => {
+    const api = await runPages([[{ __err: true, type: "404" }]], { isError, errorKey, alwaysRun: true }, { known: true, recall: true });
+    expect(api.runReports[0].errors).toEqual({ "404": 1 });
+    expect(Object.values(api.runReports[0].labels)[0]).toMatchObject({ failed: 1, empty: 0 });
+  });
+
+  it("a page served from memory (brain data) counts nothing", { timeout: 30_000 }, async () => {
+    const api = await runPages(
+      [[{ __err: true, type: "404" }]],
+      { isError, errorKey, alwaysRun: true },
+      {
+        known: true,
+        recall: true,
+        handler: async (ctx, n) => {
+          await ctx.brain.use();
+          await ctx.pushData([{ __err: true, type: "404" }]);
+        },
+      },
+    );
+    expect(api.runReports[0].errors).toBeUndefined();
   });
 });

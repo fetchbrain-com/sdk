@@ -1388,7 +1388,7 @@ export class FetchBrain {
         const pushedItems: Record<string, unknown>[] = [];
         // With analytics on, pushes are also counted as records (learning on or off).
         // With dataset capture on, the wrapper is needed so its pushes are not collected twice.
-        if (originalPushData && (config.learning !== false || collector || captureOn)) {
+        if (originalPushData && (config.learning !== false || collector || captureOn || typeof config.isError === "function")) {
           context.pushData = async (
             data: Record<string, unknown> | Record<string, unknown>[],
             ...rest: unknown[]
@@ -1460,15 +1460,17 @@ export class FetchBrain {
           logger.debug(`Run stats skipped: ${countErr}`);
         }
 
-        // Error records (isError) never reach memory; they are counted per key.
-        // Applied once, to the final list, so every push path is covered.
-        const split = splitErrors(learnItems, config, logger);
-        const toLearn = split.ok;
+        // Error records (isError) never reach memory and are counted per key. Counted
+        // from everything the handler pushed (not only what would be learned), so
+        // learning:false and alwaysRun pages are covered; a page served from memory
+        // pushes nothing here. Applied to the final lists, so every push path is covered.
+        const split = splitErrors(pushedItems, config, logger);
         if (split.errors.size > 0) mergeErrorCounts(runErrors, split.errors);
+        const toLearn = splitErrors(learnItems, config, logger).ok;
 
         // A page we would have learned from that pushed nothing counts as empty;
         // one whose records were all errors counts as failed.
-        if (counts && learnItems.length > 0 && toLearn.length === 0) {
+        if (counts && pushedItems.length > 0 && split.ok.length === 0) {
           counts.failed++;
         } else if (
           counts &&

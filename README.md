@@ -647,7 +647,7 @@ FetchBrain.enhance(crawler, {
 ```
 
 A page whose records all match counts as failed in the run report. Keys are cut to 64
-characters, and past 50 distinct keys in a run new ones count as `"other"`. Your dataset
+characters, and a run keeps up to 49 distinct keys, the rest counted as `"other"`. Your dataset
 is never changed. If `isError` throws, the record is treated as not an error.
 
 ## No Crawlee? No problem

@@ -166,7 +166,7 @@ export interface FetchBrainConfig {
 
   /**
    * The report key an error record is counted under (default: `"error"`). Keys are cut to
-   * 64 characters; past 50 distinct keys in a run, new ones count as `"other"`.
+   * 64 characters; a run keeps up to 49 distinct keys, the rest counted as `"other"`.
    */
   errorKey?: (record: Record<string, unknown>) => string;
 

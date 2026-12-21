@@ -116,7 +116,7 @@ interface FetchBrainConfig {
 
 <ParamField body="errorKey" type="(record) => string" default='() => "error"'>
   The run-report key an error record is counted under. Keys are cut to 64
-  characters; past 50 distinct keys in a run, new ones count as `"other"`.
+  characters; a run keeps up to 49 distinct keys, the rest counted as `"other"`.
 </ParamField>
 
 <ParamField body="refreshOnRebuild" type="boolean" default="false">
