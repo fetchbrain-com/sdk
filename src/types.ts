@@ -164,10 +164,11 @@ export interface FetchBrainConfig {
    * whole batch in one API call, marks known requests with `skipNavigation` so Crawlee
    * never fetches them, and stashes the result so the handler does no second recall.
    *
-   * Scope: applies to ARRAY input passed to `crawler.addRequests()` / `run(requests)`.
-   * Crawlee's context-level `enqueueLinks()` and context `addRequests()` reach the queue
-   * via other paths and are not pre-recalled (they still get handler-time recall) — in a
-   * handler, enqueue follow-ups with `context.crawler.addRequests([...])` instead.
+   * Scope: applies to array and (async) iterable input passed to `crawler.addRequests()` /
+   * `run(requests)`, and to the context `addRequests()`. Crawlee's context-level
+   * `enqueueLinks()` reaches the queue via another path and is not pre-recalled (it still
+   * gets handler-time recall) — in a handler, enqueue follow-ups with
+   * `context.addRequests([...])` instead.
    * Note known recalls are counted at enqueue time, so known requests the queue later
    * dedups still count as recalls. The recall result is a snapshot as of enqueue: data learned
    * between enqueue and execution is not picked up (the request is simply scraped and

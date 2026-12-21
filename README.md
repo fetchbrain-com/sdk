@@ -310,19 +310,19 @@ everywhere else.
 
 Things to know:
 
-- **Scope** — pre-recall applies to arrays passed to `crawler.addRequests()`
-  or `crawler.run(requests)`. Crawlee's context-level `enqueueLinks()` and
-  context `addRequests()` reach the queue by other paths and are not
-  pre-recalled (they still get handler-time recall, but the fetch has
-  already happened). Inside a handler, enqueue follow-ups through the
-  crawler to keep the benefit:
+- **Scope** — pre-recall applies to arrays and (async) iterables passed to
+  `crawler.addRequests()`, `crawler.run(requests)` and the context
+  `addRequests()`. Crawlee's `enqueueLinks()` reaches the queue by another
+  path and is not pre-recalled (it still gets handler-time recall, but the
+  fetch has already happened). Inside a handler, enqueue follow-ups with
+  `addRequests` to keep the benefit:
 
   ```typescript
-  requestHandler: async ({ $, request, crawler }) => {
+  requestHandler: async ({ $, request, addRequests }) => {
     const urls = $("a.product")
       .map((_, a) => new URL($(a).attr("href") ?? "", request.url).href)
       .get();
-    await crawler.addRequests(urls.map((url) => ({ url, label: "product" })));
+    await addRequests(urls.map((url) => ({ url, label: "product" })));
   },
   ```
 - **Metering** — known recalls are counted at enqueue time, so a known
@@ -597,7 +597,7 @@ if (result.known) {
 } else {
   // Fetch and teach
   const data = await scrapeYourWay("https://example.com/product/123");
-  await brain.learn({ url: "https://example.com/product/123", data }); // free
+  await brain.learn({ url: "https://example.com/product/123" }, data); // free
 }
 ```
 
@@ -737,7 +737,7 @@ report. Stopping a crawl from your code, or reaching a limit such as
 
 Requests skipped is what saves you requests. Late recalls are pages that came
 from the queue without a [pre-recall](#recall-at-enqueue-time-prerecall):
-links from `enqueueLinks()` or the context `addRequests()`, and every known page
+links from `enqueueLinks()`, and every known page
 on a `retryOnBlocked` crawler, plus non-GET requests without an explicit
 `uniqueKey` (pre-recall can't identify them at enqueue time; set one to let it).
 Known requests you marked `skipNavigation` yourself count only as `recalled`,
@@ -745,7 +745,7 @@ never as late recalls: they were never fetched.
 When a run has late recalls, the summary line is followed by a tip such as:
 
 ```
-3 pages were recalled after they were fetched; enqueue them with context.crawler.addRequests([...]) to skip the fetch (non-GET requests also need an explicit uniqueKey).
+3 pages were recalled after they were fetched; enqueue them with context.addRequests([...]) to skip the fetch (non-GET requests also need an explicit uniqueKey).
 ```
 
 The tip is not shown on `retryOnBlocked` crawlers (their blocked-check needs

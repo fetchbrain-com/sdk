@@ -574,7 +574,7 @@ describe("run tracking: requests skipped and late recalls", () => {
     const tips = info.mock.calls.map((c) => c.join(" ")).filter((l) => l.includes(TIP));
     expect(tips).toHaveLength(1);
     expect(tips[0]).toContain(
-      "2 pages were recalled after they were fetched; enqueue them with context.crawler.addRequests([...]) to skip the fetch (non-GET requests also need an explicit uniqueKey).",
+      "2 pages were recalled after they were fetched; enqueue them with context.addRequests([...]) to skip the fetch (non-GET requests also need an explicit uniqueKey).",
     );
     expect(report()).toMatchObject({ lateRecalls: 2, requestsSkipped: 0 });
 

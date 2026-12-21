@@ -136,7 +136,7 @@ async function scrapeProduct(url: string) {
   const data = parseProduct(html);
 
   // 3. Teach the brain
-  await brain.learn({ url, data });
+  await brain.learn({ url }, data);
 
   return data;
 }

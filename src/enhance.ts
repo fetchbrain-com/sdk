@@ -6,7 +6,9 @@ import type {
   RunReport,
   RunStatus,
   LearnedData,
+  LearnResponse,
   Logger,
+  MemoryDepth,
   RawRequest,
   RecallResult,
   QuotaCap,
@@ -109,7 +111,8 @@ function headerBytes(response: unknown): number | undefined {
 
 /**
  * Async context for tracking current request
- * This allows Dataset.pushData interception even when called statically
+ * Only `context.pushData` and the `pushData()` export are learned; a bare
+ * `Dataset.pushData()` is not intercepted (the export reads this context).
  */
 interface RequestContext {
   request: RawRequest;
@@ -536,8 +539,14 @@ export class FetchBrain {
   /**
    * Recall whether FetchBrain "knows" a URL
    */
-  async recall(options: { url: string; memory?: string }) {
-    const result = await this.client.recall({ url: options.url });
+  async recall(options: {
+    url: string;
+    method?: string;
+    uniqueKey?: string;
+    memory?: MemoryDepth;
+  }): Promise<{ known: boolean; data?: LearnedData }> {
+    const { memory, ...request } = options;
+    const result = await this.client.recall(request, memory);
     return {
       known: result.known,
       data: result.data,
@@ -547,8 +556,8 @@ export class FetchBrain {
   /**
    * "Teach" FetchBrain new data
    */
-  async learn(options: { url: string; data: Record<string, unknown> }) {
-    return this.client.learn({ url: options.url }, options.data);
+  async learn(request: RawRequest, data: LearnedData): Promise<LearnResponse> {
+    return this.client.learn(request, data);
   }
 
   /**
@@ -1289,7 +1298,7 @@ export class FetchBrain {
         }
         const flushFanOut = collector ? wrapFanOut(context, aLabel) : undefined;
 
-        // Run handler with async context (for Dataset.pushData interception)
+        // Run handler with async context (for the pushData() export)
         const requestContext: RequestContext = {
           request: rawRequest,
           client,
@@ -1659,7 +1668,7 @@ export class FetchBrain {
             // preRecall off.
             if (!observe && run.lateRecalls > 0 && !crawlerAny.retryOnBlocked && config.preRecall !== false) {
               logger.info(
-                `${run.lateRecalls} ${run.lateRecalls === 1 ? "page was" : "pages were"} recalled after ${run.lateRecalls === 1 ? "it was" : "they were"} fetched; enqueue them with context.crawler.addRequests([...]) to skip the fetch (non-GET requests also need an explicit uniqueKey).`,
+                `${run.lateRecalls} ${run.lateRecalls === 1 ? "page was" : "pages were"} recalled after ${run.lateRecalls === 1 ? "it was" : "they were"} fetched; enqueue them with context.addRequests([...]) to skip the fetch (non-GET requests also need an explicit uniqueKey).`,
               );
             }
 
@@ -1764,11 +1773,10 @@ export class FetchBrain {
     // lets known requests skip navigation entirely (request.skipNavigation) and removes
     // the per-request recall round-trip for the rest. `run(startRequests)` funnels
     // through addRequests, so wrapping it covers both entry points.
-    // Note: this covers ARRAY input to crawler.addRequests()/run(requests) only.
-    // Crawlee's context-level helpers (`enqueueLinks()`, the context `addRequests()`)
-    // feed the queue via generators/other paths and pass through un-recalled — inside
-    // a handler, enqueue follow-ups with `context.crawler.addRequests([...])` to get
-    // pre-recall (see README).
+    // Covers array and (async) iterable input to crawler.addRequests()/run(requests)
+    // and the context `addRequests()` (which calls it). `enqueueLinks()` feeds the
+    // queue another way and passes through un-recalled — enqueue follow-ups with
+    // `context.addRequests([...])` to get pre-recall (see README).
     if (!observe && config.preRecall !== false && typeof crawlerAny.addRequests === "function") {
       const originalAddRequests = crawlerAny.addRequests.bind(crawlerAny);
       if (crawlerAny.retryOnBlocked) {
@@ -1878,7 +1886,23 @@ export class FetchBrain {
         }
       };
 
-      crawlerAny.addRequests = async (requests: unknown, options?: unknown) => {
+      crawlerAny.addRequests = async (requestsIn: unknown, options?: unknown) => {
+        // Crawlee's context.addRequests()/enqueue helpers hand over generators:
+        // materialize sync/async iterables so they take the same pre-recall path
+        // (and its slicing) as arrays. A throwing iterable throws here, as it
+        // would inside Crawlee.
+        let requests = requestsIn;
+        const iterable = requestsIn as { [Symbol.iterator]?: unknown; [Symbol.asyncIterator]?: unknown } | null;
+        if (
+          iterable &&
+          typeof iterable === "object" &&
+          !Array.isArray(iterable) &&
+          (typeof iterable[Symbol.iterator] === "function" || typeof iterable[Symbol.asyncIterator] === "function")
+        ) {
+          const all: unknown[] = [];
+          for await (const r of requestsIn as AsyncIterable<unknown>) all.push(r);
+          requests = all;
+        }
         if (!Array.isArray(requests) || requests.length === 0) {
           return originalAddRequests(requests, options);
         }

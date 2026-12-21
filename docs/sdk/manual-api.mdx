@@ -12,10 +12,11 @@ for learn) for you.
 
 <Note>
   Identity is derived **server-side** from `(method, normalized url, uniqueKey)`.
-  The `FetchBrain.recall({ url })` / `learn({ url, data })` helpers key by URL. If
-  you scrape several distinct resources behind one URL (POST or GraphQL
-  endpoints), call the lower-level client with a `uniqueKey` so each is stored
-  separately — see [the Recall endpoint](/docs/api-reference/endpoints/recall).
+  `recall` and `learn` take the same request shape the crawler uses
+  (`url`, plus optional `method`, `uniqueKey`, `label`). If you scrape several
+  distinct resources behind one URL (POST or GraphQL endpoints), pass a
+  `uniqueKey` so each is stored separately — see
+  [the Recall endpoint](/docs/api-reference/endpoints/recall).
 </Note>
 
 ## Basic Usage
@@ -36,7 +37,7 @@ if (result.known) {
 } else {
   // Fetch and teach
   const data = await scrapeUrl("https://example.com/product/123");
-  await brain.learn({ url: "https://example.com/product/123", data });
+  await brain.learn({ url: "https://example.com/product/123" }, data);
 }
 ```
 
@@ -49,7 +50,9 @@ Check if the brain knows a URL.
 ```typescript
 const result = await brain.recall({
   url: "https://example.com/product/123",
-  memory: "recent", // Optional, overrides default
+  method: "GET", // Optional
+  uniqueKey: "variant-a", // Optional: tells apart resources behind one URL
+  memory: "deep", // Optional: "fresh" | "recent" | "standard" | "deep"; overrides the config default for this call
 });
 ```
 
@@ -62,15 +65,23 @@ const result = await brain.recall({
 }
 ```
 
-### `learn(options)`
+### `learn(request, data)`
 
-Teach the brain about a URL.
+Teach the brain what a request returned. `request` is the same shape as for
+`recall` (`url`, optional `method`, `uniqueKey`, `label`); `data` is one record
+or an array of records (a listing page).
 
 ```typescript
-await brain.learn({
-  url: "https://example.com/product/123",
-  data: { title: "Product Name", price: 99.99 },
-});
+await brain.learn(
+  { url: "https://example.com/product/123" },
+  { title: "Product Name", price: 99.99 },
+);
+
+// A listing page: one request, many records
+await brain.learn({ url: "https://example.com/list", uniqueKey: "p1", label: "list" }, [
+  { sku: "a" },
+  { sku: "b" },
+]);
 ```
 
 ### `stats()`

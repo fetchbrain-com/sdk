@@ -10,6 +10,7 @@ import type {
   AskOptions,
   Logger,
   RawRequest,
+  MemoryDepth,
   BatchConfig,
   LearnedData,
   ChangeStats,
@@ -596,11 +597,17 @@ export class FetchBrainClient {
   /**
    * Recall if FetchBrain "knows" a request
    */
-  async recall(request: RawRequest): Promise<RecallResult> {
+  async recall(request: RawRequest, memory?: MemoryDepth): Promise<RecallResult> {
     if (this.recallBlocked()) {
       return this.recallPaused() ? { known: false, fallback: true, refused: true } : { known: false, fallback: true };
     }
     try {
+      // Batches carry one `memory` per request body, so a recall asking for a
+      // different depth than the client's own is sent alone, never mixed in.
+      if (memory && memory !== this.config.memory) {
+        const resultMap = await this.executeBatchQuery([{ ref: "0", request }], undefined, undefined, memory);
+        return resultMap.get("0") ?? { known: false };
+      }
       return await this.batcher.query(request);
     } catch (error) {
       this.logger.debug("Recall failed:", error);
@@ -797,12 +804,13 @@ export class FetchBrainClient {
     timeout?: number,
     // When given, the caller records one breaker outcome for many calls.
     outcome?: BreakerOutcome,
+    memory?: MemoryDepth,
   ): Promise<Map<string, RecallResult>> {
     const results = new Map<string, RecallResult>();
 
     const request: RecallRequest = {
       items,
-      memory: this.config.memory,
+      memory: memory ?? this.config.memory,
     };
 
     const platformBuildId = getPlatformBuildId();
