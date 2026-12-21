@@ -263,7 +263,7 @@ interface FetchBrainConfig {
   };
   changeDetection?: { enabled?: boolean; ignoreFields?: string[] }; // Relearn known alwaysRun pages and report changes (default: off)
   reportRuns?: boolean; // Send the end-of-run report: run id, timestamps, counts per label (default: true)
-  profiles?: boolean; // Send Data health profiles: field names and counts, never values (default: true)
+  profiles?: boolean; // Data health profiles, field names and counts only. Default: pages that are learned; true: every page incl. skipLabels and learning:false; false: none
   contracts?: Record<string, { required?: string[]; minFill?: Record<string, number> }>; // Fields each label must fill (default: none)
   profileOnly?: boolean; // Monitor data health without sending records: no recall, no learning (default: false)
   isError?: (record: Record<string, unknown>) => boolean; // Error records: never learned or profiled, counted per errorKey
@@ -657,7 +657,7 @@ is never changed. If `isError` throws, the record is treated as not an error.
 
 ## Data health
 
-Every run, the SDK profiles the records your handlers push: per request label, how
+Every run, the SDK profiles the records your handlers push on pages it learns from: per request label, how
 many records there were, and for each field (nested paths to depth 3, arrays as
 `items[]`) how many records filled it and its type. **Field names and counts, never
 values.** Error records (`isError`) are left out. The profile goes to FetchBrain at
@@ -665,9 +665,17 @@ the end of the run, every hour on long runs, and when Crawlee announces an abort
 migration; FetchBrain merges it into the scraper's daily profile and warns you about
 [drift](#change-detection--drift). Turn it off with `profiles: false`.
 
+By default only pages whose records are already sent to FetchBrain are profiled: with
+`learning: false`, or for labels in `skipLabels`, nothing is profiled. Set
+`profiles: true` to profile those pages too (field names and counts only; skipLabels
+pages still get no recall and no learning). `profileOnly` profiles every page it handles,
+except `skipLabels` pages unless `profiles: true` is set.
+
 **Contracts** say which fields a label must fill. They are checked on every profile
 report once a label has 20 records; a breach is reported with the profile, alerts like
-drift, and prints `⚠️ contract [DETAIL] price: filled 80% (min 95%)` at the end of the run:
+drift. When FetchBrain's reply to a profile report includes a contract finding, the SDK
+prints it at that flush (at run end, or the hourly or abort-time report), such as
+`⚠️ contract [DETAIL] price: filled 80% (min 95%)`:
 
 ```typescript
 FetchBrain.enhance(crawler, {
@@ -925,8 +933,7 @@ length filters `X-FB-Context` uses.
 Other headers (for example
 `Proxy-Authorization` or `X-API-Key`), `userData` values and POST bodies are
 forwarded as-is — keep secrets out of them on requests FetchBrain handles,
-or route those requests through `skipLabels`, which sends no request data for them
-(their records are still profiled: field names and counts only).
+or route those requests through `skipLabels`, which sends nothing for them.
 
 `ask()` sends your question and options. At the end of a run the SDK also sends a small
 [run report](#run-report): run id, how the run ended, start/end timestamps, scraped/learned/recalled
@@ -938,10 +945,12 @@ runs, and on abort or migration) carries the run id, the build id only with
 `refreshOnRebuild`, and per label: the label, the record count, and for each field its
 name (path), how many records filled it and its type, plus any contract breaches
 (label, field, fill rate, minimum). **Field names and counts, never values.** Field
-names can themselves be data when a record is a map keyed by ids or names (for example
-`{ "sku-123": … }`): a nested object with more than 30 keys is not descended into, so
-such maps contribute no field names, but a smaller nested map's keys, and a record's own
-top-level keys (at most 100 per label), are sent as field names.
+names can themselves be data when a record is a map keyed by ids, URLs or emails (for
+example `{ "sku-1234567": … }`). At every depth, a key is sent as a field name only if it
+is 1-64 characters of letters, digits, `_ $ @ . -` and does not look like a URL, an email,
+a UUID or an id (6 or more digits in a row); any other key is sent as the placeholder
+`<key>`. A nested object with more than 30 keys is not descended into. Keys that pass
+this check (for example a short product code) are still sent as field names.
 `profiles: false` turns it off.
 
 ## Testing

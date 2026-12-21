@@ -192,7 +192,9 @@ export interface FetchBrainConfig {
   /**
    * Send a per-label profile of the records your handlers push (field names, fill
    * counts and types, never values) to FetchBrain at run end, every hour on long runs,
-   * and on an abort or migration (default: true). Drives Data health: drift and contracts.
+   * and on an abort or migration. Drives Data health: drift and contracts.
+   * Default (unset): only pages whose records are learned. `true`: every page, including
+   * `learning: false` and `skipLabels` pages. `false`: none.
    */
   profiles?: boolean;
 

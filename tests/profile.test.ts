@@ -205,3 +205,39 @@ describe("contracts", () => {
     expect(a.drain().breaches).toEqual([]);
   });
 });
+
+describe("field names that look like data", () => {
+  it("folds URL-, email-, UUID- and digit-keyed map keys into <key>, at every depth; normal names unchanged", () => {
+    const a = mk();
+    a.add("l", [
+      {
+        title: "t",
+        "https://shop.example/p/1": 1,
+        "example.com": 1,
+        byEmail: { "jane.doe@example.com": { qty: 1 } },
+        byId: { "3f2b8c1e-9a4d-4e2f-8b6a-1c2d3e4f5a6b": 1, "1234567": 2 },
+        items: [{ "sku-9876543": 1, price: 2 }],
+        ["x".repeat(65)]: 1,
+      },
+    ]);
+    const f = fields(a, "l")!;
+    const names = Object.keys(f);
+    expect(names).toEqual(
+      expect.arrayContaining(["title", "<key>", "byEmail", "byEmail.<key>", "byEmail.<key>.qty", "byId", "byId.<key>", "items[]", "items[].<key>", "items[].price"]),
+    );
+    const joined = names.join("|");
+    for (const raw of ["https", "example.com", "jane", "3f2b8c1e", "1234567", "9876543", "xxxxx"]) {
+      expect(joined).not.toContain(raw);
+    }
+    expect(f["<key>"].filled).toBe(1); // counted once per record however many keys fold into it
+  });
+
+  it("unlabeled records are still split by their raw key shape", () => {
+    const a = mk();
+    a.add(undefined, [{ "id-1234567": 1 }, { "id-7654321": 1 }]);
+    const labels = Object.keys(a.drain().profiles);
+    expect(labels).toHaveLength(2);
+    expect(labels.every((l) => l.startsWith("_nolabel:"))).toBe(true);
+  });
+});
+

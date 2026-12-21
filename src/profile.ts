@@ -96,6 +96,25 @@ const MAX_LABELS = 50;
 
 const has = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
 
+/** A key that looks like data, not a field name, is reported as this segment. */
+export const KEY_PLACEHOLDER = "<key>";
+const FIELD_SEGMENT = /^[A-Za-z0-9_$@.-]{1,64}$/;
+const UUID_LIKE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const EMAIL_LIKE = /^[^@]+@[^@]+\.[^@]+$/;
+const URL_LIKE = /^(https?|www\.)|\.(com|net|org|io|co|de|uk|fr|es|it|nl|ro|ae|info|biz|app|dev|shop|html?|php)$/i;
+const LONG_DIGITS = /\d{6,}/;
+
+/**
+ * The path segment a record key is profiled under. Profiles carry field names,
+ * so a key that looks like data (a map keyed by URLs, emails, ids) is folded
+ * into one placeholder segment and never leaves the process.
+ */
+export function fieldSegment(key: string): string {
+  if (!FIELD_SEGMENT.test(key)) return KEY_PLACEHOLDER;
+  if (UUID_LIKE.test(key) || EMAIL_LIKE.test(key) || URL_LIKE.test(key) || LONG_DIGITS.test(key)) return KEY_PLACEHOLDER;
+  return key;
+}
+
 function typeOf(v: unknown): string | null {
   if (v === null || v === undefined) return null;
   if (Array.isArray(v)) return "array";
@@ -183,8 +202,36 @@ export class ProfileAggregator {
       acc.total++;
       // Each path counts at most once per record, so filled <= total.
       const seen = new Map<string, RecordPath>();
-      for (const k of keys) this.visit(seen, k, record[k], 1);
+      for (const k of keys) this.visit(seen, fieldSegment(k), record[k], 1);
       for (const [name, rp] of seen) this.apply(acc, key, name, rp);
+    }
+  }
+
+  /**
+   * Put a drained report back (its send failed), so the next drain includes it.
+   * Keeps the same label and field bounds as add(); breaches are recomputed on drain.
+   */
+  merge(report: ProfileReport): void {
+    for (const [label, p] of Object.entries(report?.profiles ?? {})) {
+      if (!p || typeof p.total !== "number" || p.total <= 0) continue;
+      let acc = this.accs.get(label);
+      if (!acc) {
+        if (this.accs.size >= MAX_LABELS && !this.contractFor(label)) continue;
+        acc = { total: 0, fields: new Map() };
+        this.accs.set(label, acc);
+      }
+      acc.total += p.total;
+      for (const [name, stat] of Object.entries(p.fields ?? {})) {
+        let f = acc.fields.get(name);
+        if (!f) {
+          if (acc.fields.size >= this.opts.maxFields * 2 && !this.contractFields(label).has(name)) continue;
+          f = { filled: 0, types: new Map() };
+          acc.fields.set(name, f);
+        }
+        f.filled += stat.filled;
+        // The majority type stands for the records it came from.
+        if (stat.type) f.types.set(stat.type, (f.types.get(stat.type) ?? 0) + Math.max(stat.filled, 1));
+      }
     }
   }
 
@@ -274,7 +321,7 @@ export class ProfileAggregator {
         if (!isRecord(el)) continue;
         const keys = Object.keys(el).filter((k) => has(el, k));
         if (keys.length > MAX_OBJECT_KEYS) continue;
-        for (const k of keys) this.visit(seen, `${name}.${k}`, el[k], depth + 1);
+        for (const k of keys) this.visit(seen, `${name}.${fieldSegment(k)}`, el[k], depth + 1);
       }
       return;
     }
@@ -282,6 +329,6 @@ export class ProfileAggregator {
     if (!isRecord(v) || depth >= this.opts.maxDepth) return;
     const keys = Object.keys(v).filter((k) => has(v, k));
     if (keys.length > MAX_OBJECT_KEYS) return;
-    for (const k of keys) this.visit(seen, `${path}.${k}`, v[k], depth + 1);
+    for (const k of keys) this.visit(seen, `${path}.${fieldSegment(k)}`, v[k], depth + 1);
   }
 }

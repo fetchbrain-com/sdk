@@ -260,6 +260,8 @@ const DRIFT_KINDS = new Set(["fill_drop", "missing", "type_changed", "contract"]
 export const PROFILE_FLUSH_INTERVAL_MS = 60 * 60 * 1000;
 const PROFILE_MAX_FIELDS = 100;
 const PROFILE_MAX_DEPTH = 3;
+/** 4xx replies after which a profile report is kept and sent again with the next flush. */
+const RETRY_PROFILE_STATUSES = new Set([401, 404, 408, 429]);
 /** Strip control, bidi-override and zero-width characters (incl. ANSI escapes) and clamp length — drift text is printed to the console. */
 export const clipText = (v: unknown, max = 128): string =>
   String(v)
@@ -376,6 +378,9 @@ export class FetchBrainClient {
   /** Hourly report timer (unref'd): one per run, or one for manual use outside a run. */
   private profileTimer: ReturnType<typeof setInterval> | undefined;
   private profileRunActive = false;
+  /** Set by the first crawler run: profiles then only count inside a run. */
+  private profileEnhanced = false;
+  private profileLateWarned = false;
   /** Profile flushes run one after another, never two at once. */
   private profileFlushChain: Promise<void> = Promise.resolve();
   /** Once per run: the over-plan notice and each drift finding. */
@@ -1125,6 +1130,14 @@ export class FetchBrainClient {
       // isError only filters here: error records are counted by the run report.
       const { ok } = splitErrors(records, this.config, this.logger);
       if (ok.length === 0) return;
+      if (this.profileEnhanced && !this.profileRunActive) {
+        // A page finishing after its crawler run ended: no run to report it under.
+        if (!this.profileLateWarned) {
+          this.profileLateWarned = true;
+          this.logger.debug("Profile skipped: records arrived after the run ended");
+        }
+        return;
+      }
       agg.add(label, ok);
       // Outside a crawler run (manual learn): report hourly from first use.
       if (!this.profileRunActive) this.startProfileTimer();
@@ -1140,6 +1153,7 @@ export class FetchBrainClient {
   beginProfileRun(runId: string): void {
     this.profileRunId = runId;
     this.profileRunActive = true;
+    this.profileEnhanced = true;
     this.profileOverPlanWarned = false;
     this.profileDriftSeen.clear();
     this.stopProfileTimer();
@@ -1151,6 +1165,11 @@ export class FetchBrainClient {
     this.profileRunActive = false;
     this.profileRunId = undefined;
     this.stopProfileTimer();
+  }
+
+  /** Outside a crawler run, the next profile report starts a new run id (manual flush()). */
+  rotateProfileRunId(): void {
+    if (!this.profileRunActive) this.profileRunId = undefined;
   }
 
   private startProfileTimer(): void {
@@ -1190,7 +1209,16 @@ export class FetchBrainClient {
     const platformBuildId = getPlatformBuildId();
     const build = this.config.refreshOnRebuild && platformBuildId ? platformBuildId : undefined;
     const runId = (this.profileRunId ??= randomUUID());
-    const result = await this.reportProfiles({ runId, ...(build ? { build } : {}), report });
+    const result = await this.sendProfiles({ runId, ...(build ? { build } : {}), report });
+    if (result.retry) {
+      // Not delivered: kept for the next flush, within the aggregator's bounds.
+      try {
+        agg.merge(report);
+      } catch (err) {
+        this.logger.debug("Profile report dropped:", err);
+      }
+      return;
+    }
     try {
       if (result.overPlan && !this.profileOverPlanWarned) {
         this.profileOverPlanWarned = true;
@@ -1214,7 +1242,21 @@ export class FetchBrainClient {
    * failure or timeout it returns no drift.
    */
   async reportProfiles(body: { runId: string; build?: string; report: ProfileReport }): Promise<{ drift: DriftItem[]; overPlan?: boolean }> {
-    if (this.isKeyRejected() || this.circuitBreaker.isOpen()) return { drift: [] };
+    const { drift, overPlan } = await this.sendProfiles(body);
+    return { drift, ...(overPlan ? { overPlan } : {}) };
+  }
+
+  /**
+   * reportProfiles plus whether the report should be sent again: yes after an
+   * outage (5xx, network error, timeout), a 401, 404, 408 or 429; no after a
+   * refusal of the report itself (400, 403, 413, 422 and other 4xx).
+   */
+  private async sendProfiles(body: {
+    runId: string;
+    build?: string;
+    report: ProfileReport;
+  }): Promise<{ drift: DriftItem[]; overPlan?: boolean; retry: boolean }> {
+    if (this.isKeyRejected() || this.circuitBreaker.isOpen()) return { drift: [], retry: true };
     try {
       const response = await this.makeRequest<{ drift?: unknown; overPlan?: unknown }>(
         "/v1/profiles",
@@ -1228,12 +1270,13 @@ export class FetchBrainClient {
         if (clean) drift.push(clean);
         if (drift.length >= MAX_DRIFT_ITEMS) break;
       }
-      return { drift, ...(response?.overPlan === true ? { overPlan: true } : {}) };
+      return { drift, retry: false, ...(response?.overPlan === true ? { overPlan: true } : {}) };
     } catch (error) {
       if (isOutage(error)) this.circuitBreaker.recordFailure();
       else this.noteRefusal(error);
       this.logger.debug("Profile report failed:", error);
-      return { drift: [] };
+      const retry = isOutage(error) || (error instanceof ApiError && RETRY_PROFILE_STATUSES.has(error.status));
+      return { drift: [], retry };
     }
   }
 

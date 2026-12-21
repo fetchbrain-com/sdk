@@ -46,7 +46,9 @@ on that.
 | `report.profiles` | object | Per label: `total` records and, per field path, `filled` count and majority `type` (`string`, `number`, `boolean`, `object`, `array` or `null`). Unlabeled records are keyed `_nolabel:<shape>` |
 | `report.breaches` | array | Contract breaches: `label`, `field`, `kind` (`required_missing` or `below_min_fill`), `fill` and `min` (0..1) |
 
-No record values are ever sent.
+No record values are ever sent. A key that looks like data (a URL, an email, a
+UUID, 6 or more digits in a row, or anything but 1-64 characters of letters,
+digits, `_ $ @ . -`) is sent as the path segment `<key>`.
 
 ## Response
 

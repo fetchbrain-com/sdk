@@ -20,18 +20,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Data health profile reports: per label, the record count and per field (nested paths to depth 3, arrays as
   `items[]`) how many records filled it and its type — field names and counts, never values — sent to
   `POST /v1/profiles` at run end, every hour on long runs, and on Crawlee's `aborting` / `migrating` events.
-  `isError` records are left out. Drift and contract findings in the reply are logged once per run. `profiles: false`
-  turns it off.
+  By default only pages whose records are learned are profiled; `profiles: true` also profiles `learning: false`
+  and `skipLabels` pages, `profiles: false` turns it off. `isError` records are left out, and keys that look like data
+  (URLs, emails, UUIDs, long digit runs) are sent as `<key>`. Drift and contract findings in the reply are logged once
+  per run. A report that could not be delivered is sent again with the next one.
 - `contracts`: fields each label must fill (`required`, `minFill`), checked on every profile report once a label has
-  20 records; breaches are sent with the profile and logged as `⚠️ contract [label] field: filled X% (min Y%)`.
+  20 records; breaches are sent with the profile, and a contract finding in FetchBrain's reply is logged at that flush
+  as `⚠️ contract [label] field: filled X% (min Y%)`.
 - `profileOnly` (default off): monitor data health without sending any record — no recall, no learning, every
   handler runs; only profiles, contract breaches and run reports are sent.
 - `FetchBrain.flush()`: sends queued learns and the profile report; call it before a script that uses `learn()` exits.
+  Each `flush()` starts a new run id for later profile reports.
 
 ### Changed
 - Profiles (field fill rates and types) are now built by the SDK and sent once per run (and hourly on long runs),
-  instead of being computed from learned records. Pages with `learning: false`, `alwaysRun` pages re-scraped while
-  known, and `skipLabels` pages are profiled too.
+  instead of being computed from learned records. `alwaysRun` pages re-scraped while known are profiled too.
 - `FetchBrain.learn(request, data)` replaces `learn({ url, data })`: the first argument is the request
   (`url`, optional `method`, `uniqueKey`, `userData`, …), so non-GET requests and explicit `uniqueKey`s get their own memory.
 - Requests added with `context.addRequests()` and (async) iterables passed to `crawler.addRequests()` /

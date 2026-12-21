@@ -6,7 +6,7 @@
 import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from "vitest";
 import http from "node:http";
 import { CheerioCrawler, Configuration } from "crawlee";
-import { FetchBrain, pushData as fbPushData } from "../src/enhance";
+import { FetchBrain, pushData as fbPushData, getCurrentContext } from "../src/enhance";
 import { FetchBrainClient, describeDrift } from "../src/client";
 
 type Rec = Record<string, unknown>;
@@ -123,7 +123,8 @@ describe("profile reports in a crawl", () => {
     expect(body.runId).toBe(api.runReports[0].runId);
     // No value of any record leaves the process in the profile report.
     expect(api.profiles[0].raw).not.toMatch(/VALUE_SENTINEL/);
-    expect(api.profiles[0].raw).not.toMatch(/100\d|101\d|102\d/);
+    // Values only within the report (the run id is random and may contain any digits).
+    expect(JSON.stringify(api.profiles[0].body.report)).not.toMatch(/10[0-2]\d/);
   });
 
   it("sends nothing when no records were pushed", { timeout: 30_000 }, async () => {
@@ -165,14 +166,36 @@ describe("profile reports in a crawl", () => {
     expect(totalOf(api.profiles)).toBe(4);
   });
 
-  it("learning: false still profiles", { timeout: 30_000 }, async () => {
+  it("learning: false without a profiles option sends no profile", { timeout: 30_000 }, async () => {
     const { api } = await crawl(async (ctx, i) => ctx.pushData(item(i)), 3, { learning: false, recall: false });
+    expect(api.learns).toHaveLength(0);
+    expect(api.profiles).toHaveLength(0);
+  });
+
+  it("learning: false with profiles: true profiles every page", { timeout: 30_000 }, async () => {
+    const { api } = await crawl(async (ctx, i) => ctx.pushData(item(i)), 3, { learning: false, recall: false, profiles: true });
     expect(api.learns).toHaveLength(0);
     expect(totalOf(api.profiles)).toBe(3);
   });
 
-  it("skipLabels pages are profiled with analytics off", { timeout: 30_000 }, async () => {
-    const { api } = await crawl(async (ctx, i) => ctx.pushData(item(i)), 2, { skipLabels: ["detail"] });
+  it("skipLabels pages stay fully bypassed by default: not profiled, handler untouched", { timeout: 30_000 }, async () => {
+    const seen: unknown[] = [];
+    const { api } = await crawl(
+      async (ctx, i) => {
+        seen.push(getCurrentContext());
+        await ctx.pushData(item(i));
+      },
+      2,
+      { skipLabels: ["detail"] },
+    );
+    expect(seen).toEqual([undefined, undefined]);
+    expect(api.recalls).toHaveLength(0);
+    expect(api.learns).toHaveLength(0);
+    expect(api.profiles).toHaveLength(0);
+  });
+
+  it("skipLabels pages are profiled with profiles: true (analytics off)", { timeout: 30_000 }, async () => {
+    const { api } = await crawl(async (ctx, i) => ctx.pushData(item(i)), 2, { skipLabels: ["detail"], profiles: true });
     expect(api.recalls).toHaveLength(0);
     expect(api.learns).toHaveLength(0);
     expect(totalOf(api.profiles)).toBe(2);
@@ -354,7 +377,91 @@ describe("FetchBrainClient profiles", () => {
   });
 });
 
+describe("FetchBrainClient profile retries and run bounds", () => {
+  const client = () => new FetchBrainClient({ apiKey: "fb_test_key" } as any);
+
+  it("a failed report is merged back and sent with the next flush", async () => {
+    let status = 500;
+    const api = fakeApi();
+    const sent: any[] = [];
+    vi.spyOn(globalThis, "fetch" as any).mockImplementation((async (input: any, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/v1/profiles") {
+        sent.push({ body: JSON.parse(init!.body as string), status });
+        return new Response(JSON.stringify({ drift: [] }), { status });
+      }
+      return api.fetchImpl(input, init);
+    }) as any);
+    const c = client();
+    c.beginProfileRun("run-1");
+    c.profile("detail", [item(1), item(2)]);
+    await c.flushProfiles();
+    status = 200;
+    c.profile("detail", [item(3)]);
+    await c.flushProfiles();
+    c.endProfileRun();
+    expect(sent).toHaveLength(2);
+    expect(sent[1].body.report.profiles.detail.total).toBe(3);
+    expect(sent[1].body.report.profiles.detail.fields.title).toEqual({ filled: 3, type: "string" });
+  });
+
+  it("a refused report (400) is not sent again", async () => {
+    const sent: number[] = [];
+    vi.spyOn(globalThis, "fetch" as any).mockImplementation((async (_input: any, init?: RequestInit) => {
+      sent.push(JSON.parse(init!.body as string).report.profiles.detail.total);
+      return new Response(JSON.stringify({ error: "bad" }), { status: 400 });
+    }) as any);
+    const c = client();
+    c.beginProfileRun("run-1");
+    c.profile("detail", [item(1)]);
+    await c.flushProfiles();
+    c.profile("detail", [item(2)]);
+    await c.flushProfiles();
+    c.endProfileRun();
+    expect(sent).toEqual([1, 1]);
+  });
+
+  it("records arriving after an enhanced run ended are ignored (no manual timer or run id)", async () => {
+    vi.useFakeTimers();
+    const api = fakeApi();
+    vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);
+    const c = client();
+    c.beginProfileRun("run-1");
+    await c.flushProfiles();
+    c.endProfileRun();
+    c.profile("detail", [item(1)]);
+    expect(vi.getTimerCount()).toBe(0);
+    await c.flushProfiles();
+    expect(api.profiles).toHaveLength(0);
+  });
+});
+
 describe("manual FetchBrain.learn", () => {
+  it("each flush() starts a new run id for the next report", async () => {
+    const api = fakeApi();
+    vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);
+    const fb = new FetchBrain({ apiKey: "fb_test_key" });
+    await fb.learn({ url: "https://example.com/a", label: "detail" }, item(1));
+    await fb.flush();
+    await fb.learn({ url: "https://example.com/b", label: "detail" }, item(2));
+    await fb.flush();
+    expect(api.profiles).toHaveLength(2);
+    expect(api.profiles[0].body.runId).not.toBe(api.profiles[1].body.runId);
+  });
+
+  it("learning: false profiles nothing unless profiles: true", async () => {
+    const api = fakeApi();
+    vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);
+    const off = new FetchBrain({ apiKey: "fb_test_key", learning: false });
+    await off.learn({ url: "https://example.com/a", label: "detail" }, item(1));
+    await off.flush();
+    expect(api.profiles).toHaveLength(0);
+    const on = new FetchBrain({ apiKey: "fb_test_key", learning: false, profiles: true });
+    await on.learn({ url: "https://example.com/a", label: "detail" }, item(1));
+    await on.flush();
+    expect(api.profiles).toHaveLength(1);
+  });
+
   it("profiles the records, learns them, and flush() sends the report", async () => {
     const api = fakeApi();
     vi.spyOn(globalThis, "fetch" as any).mockImplementation(api.fetchImpl as any);
