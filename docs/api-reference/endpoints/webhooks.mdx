@@ -1,0 +1,101 @@
+---
+title: Alert Webhooks
+description: "Get data health alerts posted to your own endpoint or Slack"
+---
+
+FetchBrain can post a data health alert to one HTTPS endpoint per account when a
+scraper's output changes or breaks a data contract. Set it up under
+**Settings, Alert webhook** in the dashboard: save the URL, copy the signing
+secret (shown once), and use **Send test** to check it.
+
+Saving always creates a new secret, so saving over an existing endpoint rotates it.
+
+## Events
+
+| `type` | Sent when |
+|---|---|
+| `drift` | A scraper's output no longer matches what it usually learns |
+| `contract_breach` | A field falls below the minimum fill you set in the scraper's data contract |
+| `run_flag` | A run had too many pages that pushed no data or failed |
+| `test` | You pressed **Send test** |
+
+Each alert covers one scraper label for one day.
+
+## JSON body
+
+```json
+{
+  "type": "contract_breach",
+  "scraper": "my-scraper",
+  "label": "DETAIL",
+  "day": "2026-12-21",
+  "items": [
+    { "field": "price", "kind": "contract", "from": 0.95, "to": 0.8 }
+  ]
+}
+```
+
+- `items[].kind` is `fill_drop`, `missing`, `type_changed` or `contract` for
+  `drift` and `contract_breach`. For `contract`, `from` is the minimum fill you
+  set and `to` the fill seen (both 0 to 1).
+- For `run_flag`, items look like `{ "kind": "empty_pages", "rate": 0.4 }` or
+  `{ "kind": "failed_pages", "rate": 0.2 }`.
+- Field names only: no scraped values are ever included.
+
+The request carries `X-FetchBrain-Event` (the `type`) and `X-FetchBrain-Signature`.
+
+## Slack format
+
+Choose **Slack** as the format and use a Slack incoming webhook URL. The body is
+`{ "text": "..." }` with a short summary and a link to the scraper page. Slack
+requests are not signed with a header you need to check (Slack's URL is the
+credential), so keep that URL private.
+
+## Verify the signature
+
+JSON requests carry:
+
+```
+X-FetchBrain-Signature: t=<unix seconds>,v1=<hex>
+```
+
+`v1` is the HMAC-SHA256 of `t + "." + rawBody`, keyed with your secret. Verify it
+against the **raw** request body (before any JSON parsing), compare in constant
+time, and reject old timestamps to stop replays.
+
+```js
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+export function verify(rawBody, header, secret, toleranceSeconds = 300) {
+  const parts = Object.fromEntries(header.split(",").map((p) => p.split("=")));
+  const t = Number(parts.t);
+  if (!Number.isFinite(t) || Math.abs(Date.now() / 1000 - t) > toleranceSeconds) return false;
+  const expected = createHmac("sha256", secret).update(`${t}.${rawBody}`).digest("hex");
+  const got = Buffer.from(parts.v1 ?? "", "hex");
+  const want = Buffer.from(expected, "hex");
+  return got.length === want.length && timingSafeEqual(got, want);
+}
+```
+
+Answer with any `2xx` status once the request is verified.
+
+## Delivery
+
+- HTTPS URLs only. Private and local addresses are refused.
+- Redirects are not followed: give the final URL.
+- Each attempt times out after 5 seconds.
+- At most 60 deliveries per account per hour, counting retries and test sends.
+- A `5xx`, `408`, `429` or timeout is retried, up to 5 times with growing delays.
+  Other `4xx` answers are not retried.
+- Sending a test is limited to 5 per minute.
+
+## Manage it over the API
+
+These endpoints use the same authentication as the rest of the API.
+
+| Request | Does |
+|---|---|
+| `GET /v1/webhooks` | `{ "webhook": { "url", "format", "createdAt" } }`, or `null`. The `url` is masked. |
+| `PUT /v1/webhooks` | Body `{ "url", "format": "json" \| "slack" }`. Returns `{ url, format, secret }`: the only time the secret is shown. |
+| `DELETE /v1/webhooks` | Removes the endpoint. |
+| `POST /v1/webhooks/test` | Sends one signed `test` event. Returns `{ "delivered", "status"? }`. |
