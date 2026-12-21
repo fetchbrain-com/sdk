@@ -1,6 +1,8 @@
 /**
- * Record helpers shared by learning and the run report.
+ * Record helpers shared by learning and the run report, plus per-label field
+ * profiles (field names and fill counts only, never values) and contracts.
  */
+import { createHash } from "node:crypto";
 
 /** Run-report error keys: at most 50 (49 distinct plus "other"), each at most 64 characters. */
 export const ERROR_KEY_MAX = 64;
@@ -58,4 +60,198 @@ export function splitErrors(
     addError(errors, key, 1);
   }
   return { ok, errors };
+}
+
+// ---------------------------------------------------------------------------
+// Profiles and contracts. Same shape and rules as the API's services/drift.ts.
+// ---------------------------------------------------------------------------
+
+export interface FieldStat {
+  filled: number;
+  type: string | null;
+}
+export interface LabelProfile {
+  total: number;
+  fields: Record<string, FieldStat>;
+}
+export type Contracts = Record<string, { required?: string[]; minFill?: Record<string, number> }>;
+export interface ContractBreach {
+  label: string;
+  field: string;
+  kind: "required_missing" | "below_min_fill";
+  fill: number;
+  min: number;
+}
+export interface ProfileReport {
+  profiles: Record<string, LabelProfile>;
+  breaches: ContractBreach[];
+}
+
+const NO_LABEL = "_nolabel";
+const LABEL_MAX_CHARS = 64;
+const CONTRACT_MIN_ITEMS = 20;
+const MAX_OBJECT_KEYS = 30;
+const MAX_ARRAY_ELEMENTS = 100;
+const MAX_LABELS = 50;
+
+const has = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
+
+function typeOf(v: unknown): string | null {
+  if (v === null || v === undefined) return null;
+  if (Array.isArray(v)) return "array";
+  const t = typeof v;
+  return t === "string" || t === "number" || t === "boolean" || t === "object" ? t : null;
+}
+
+function isFilled(v: unknown): boolean {
+  if (v === null || v === undefined) return false;
+  if (typeof v === "string") return v.trim().length > 0;
+  if (Array.isArray(v)) return v.length > 0;
+  return true;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function normalizeLabel(label: unknown): string {
+  const text = typeof label === "string" ? label : "";
+  const trimmed = text.trim().slice(0, LABEL_MAX_CHARS);
+  return trimmed.length > 0 ? trimmed : NO_LABEL;
+}
+
+function majorityType(types: Map<string, number>): string | null {
+  let best: string | null = null;
+  let bestN = 0;
+  for (const [t, n] of types) {
+    if (n > bestN || (n === bestN && best !== null && t < best)) {
+      best = t;
+      bestN = n;
+    }
+  }
+  return best;
+}
+
+interface FieldAcc {
+  filled: number;
+  types: Map<string, number>;
+}
+interface LabelAcc {
+  total: number;
+  fields: Map<string, FieldAcc>;
+}
+
+export class ProfileAggregator {
+  private accs = new Map<string, LabelAcc>();
+  private shapeSigs = new Map<string, string>();
+
+  constructor(private opts: { maxFields: number; maxDepth: number; contracts?: Contracts }) {}
+
+  isEmpty(): boolean {
+    return this.accs.size === 0;
+  }
+
+  add(label: string | undefined, records: Record<string, unknown>[]): void {
+    const base = normalizeLabel(label);
+    for (const record of records) {
+      if (!isRecord(record)) continue;
+      const keys = Object.keys(record).filter((k) => has(record, k));
+      let key = base;
+      if (base === NO_LABEL) key = `${NO_LABEL}:${this.shapeSig(keys)}`;
+      let acc = this.accs.get(key);
+      if (!acc) {
+        if (this.accs.size >= MAX_LABELS) continue;
+        acc = { total: 0, fields: new Map() };
+        this.accs.set(key, acc);
+      }
+      acc.total++;
+      for (const k of keys) this.visit(acc, key, k, record[k], 1);
+    }
+  }
+
+  drain(): ProfileReport {
+    const profiles: Record<string, LabelProfile> = {};
+    const breaches: ContractBreach[] = [];
+    for (const [label, acc] of this.accs) {
+      const full = new Map<string, FieldStat>();
+      for (const [name, f] of acc.fields) full.set(name, { filled: f.filled, type: majorityType(f.types) });
+
+      const contract = this.contractFor(label);
+      if (contract && acc.total >= CONTRACT_MIN_ITEMS) {
+        const fill = (field: string) => (full.get(field)?.filled ?? 0) / acc.total;
+        for (const field of contract.required ?? []) {
+          const f = fill(field);
+          if (f < 1) breaches.push({ label, field, kind: "required_missing", fill: f, min: 1 });
+        }
+        for (const [field, min] of Object.entries(contract.minFill ?? {})) {
+          const f = fill(field);
+          if (f < min) breaches.push({ label, field, kind: "below_min_fill", fill: f, min });
+        }
+      }
+
+      const pinned = this.contractFields(label);
+      const names = [...full.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const ordered = [...names.filter((n) => pinned.has(n)), ...names.filter((n) => !pinned.has(n))];
+      const fields: Record<string, FieldStat> = {};
+      for (const name of ordered.slice(0, this.opts.maxFields)) {
+        Object.defineProperty(fields, name, { value: full.get(name), enumerable: true, writable: true, configurable: true });
+      }
+      Object.defineProperty(profiles, label, { value: { total: acc.total, fields }, enumerable: true, writable: true, configurable: true });
+    }
+    this.accs = new Map();
+    return { profiles, breaches };
+  }
+
+  private shapeSig(keys: string[]): string {
+    const shape = [...keys].sort().join(",");
+    let sig = this.shapeSigs.get(shape);
+    if (sig === undefined) {
+      sig = createHash("sha256").update(shape).digest("hex").slice(0, 8);
+      if (this.shapeSigs.size < 1000) this.shapeSigs.set(shape, sig);
+    }
+    return sig;
+  }
+
+  private contractFor(label: string): { required?: string[]; minFill?: Record<string, number> } | undefined {
+    const c = this.opts.contracts;
+    return c && has(c, label) ? c[label] : undefined;
+  }
+
+  private contractFields(label: string): Set<string> {
+    const c = this.contractFor(label);
+    return new Set([...(c?.required ?? []), ...Object.keys(c?.minFill ?? {})]);
+  }
+
+  private stat(acc: LabelAcc, label: string, name: string, v: unknown): void {
+    let f = acc.fields.get(name);
+    if (!f) {
+      // Bound memory against dynamic keys; contract fields are always kept.
+      if (acc.fields.size >= this.opts.maxFields * 2 && !this.contractFields(label).has(name)) return;
+      f = { filled: 0, types: new Map() };
+      acc.fields.set(name, f);
+    }
+    if (isFilled(v)) f.filled++;
+    const t = typeOf(v);
+    if (t) f.types.set(t, (f.types.get(t) ?? 0) + 1);
+  }
+
+  private visit(acc: LabelAcc, label: string, path: string, v: unknown, depth: number): void {
+    if (Array.isArray(v)) {
+      const name = `${path}[]`;
+      this.stat(acc, label, name, v);
+      if (depth >= this.opts.maxDepth) return;
+      for (const el of v.slice(0, MAX_ARRAY_ELEMENTS)) {
+        if (!isRecord(el)) continue;
+        const keys = Object.keys(el).filter((k) => has(el, k));
+        if (keys.length > MAX_OBJECT_KEYS) continue;
+        for (const k of keys) this.visit(acc, label, `${name}.${k}`, el[k], depth + 1);
+      }
+      return;
+    }
+    this.stat(acc, label, path, v);
+    if (!isRecord(v) || depth >= this.opts.maxDepth) return;
+    const keys = Object.keys(v).filter((k) => has(v, k));
+    if (keys.length > MAX_OBJECT_KEYS) return;
+    for (const k of keys) this.visit(acc, label, `${path}.${k}`, v[k], depth + 1);
+  }
 }
