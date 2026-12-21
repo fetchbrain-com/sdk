@@ -22,6 +22,7 @@ import {
   usageLimitLabel,
 } from "./client";
 import { createLogger } from "./logger";
+import { installDatasetCapture, setCaptureDebug } from "./capture";
 import { getPlatformBuildId } from "./native-context";
 import type { AnalyticsQueue, Collector } from "./analytics/collector";
 
@@ -111,10 +112,10 @@ function headerBytes(response: unknown): number | undefined {
 
 /**
  * Async context for tracking current request
- * Only `context.pushData` and the `pushData()` export are learned; a bare
- * `Dataset.pushData()` is not intercepted (the export reads this context).
+ * `context.pushData` and the `pushData()` export are learned; other dataset
+ * pushes only with `captureDatasetPushes` (see capture.ts, which reads this context).
  */
-interface RequestContext {
+export interface RequestContext {
   request: RawRequest;
   client: FetchBrainClient;
   learning: boolean;
@@ -123,6 +124,19 @@ interface RequestContext {
   relearn: boolean;
   /** Items this request pushed; learned together once the handler succeeds. */
   items: Record<string, unknown>[];
+  /**
+   * Every record the handler pushed (context.pushData, the pushData() export and
+   * captured dataset pushes), learned or not; recalled data is never included.
+   */
+  pushed: Record<string, unknown>[];
+  /**
+   * True only in the derived context an SDK push wrapper runs its push in, so the
+   * dataset capture patch skips a push the wrapper already collected. Scoped by
+   * AsyncLocalStorage, so a concurrent push from the same handler is unaffected.
+   */
+  inWrapperPush: boolean;
+  /** Set once `context.brain.use()` pushed recalled data: later pushes are not collected. */
+  servedFromMemory?: boolean;
   /** Analytics (set only while analytics is on): custom events and record counts for this request. */
   capture?: CaptureFn;
   records?: (count: number) => void;
@@ -427,6 +441,28 @@ function userDataForCallback(userData: Record<string, unknown> | undefined): Rec
   return out;
 }
 
+let duplicateCrawleeWarned = false;
+
+/**
+ * Warn once when the `crawlee` this SDK resolves is not the copy the crawler uses
+ * (two installed copies): pushes made through the other copy's Dataset class are
+ * then not captured. Never throws.
+ */
+async function warnDuplicateCrawlee(defaultDataset: object, logger: Logger): Promise<void> {
+  if (duplicateCrawleeWarned) return;
+  try {
+    const { Dataset } = (await import("crawlee")) as { Dataset?: { prototype: object } };
+    if (Dataset && !(defaultDataset instanceof (Dataset as unknown as new () => object))) {
+      duplicateCrawleeWarned = true;
+      logger.warn(
+        "captureDatasetPushes: two copies of crawlee are installed — pushes made through the other copy are not learned. Deduplicate crawlee (npm ls crawlee).",
+      );
+    }
+  } catch (importErr) {
+    logger.debug(`captureDatasetPushes: duplicate check skipped: ${importErr}`);
+  }
+}
+
 /**
  * Get the current request context (used by pushData wrapper)
  */
@@ -703,6 +739,42 @@ export class FetchBrain {
         }
       }
       return undefined;
+    };
+
+    // Opt-in: learn records pushed to the crawler's dataset by any path (static
+    // Dataset.pushData, Actor.pushData, crawler.pushData, listed named datasets).
+    // The patch is installed for the duration of each run() (see capture.ts).
+    const captureOn = config.captureDatasetPushes === true;
+    if (captureOn) setCaptureDebug(config.debug === true);
+    const startDatasetCapture = async (): Promise<(() => void) | undefined> => {
+      try {
+        const getDataset = (crawler as { getDataset?: (idOrName?: string) => Promise<object> }).getDataset;
+        if (typeof getDataset !== "function") {
+          logger.warn("captureDatasetPushes: this crawler has no getDataset() — dataset pushes are not captured");
+          return undefined;
+        }
+        const defaultDataset = await getDataset.call(crawler);
+        const targets: object[] = [defaultDataset];
+        for (const name of config.datasets ?? []) {
+          try {
+            // Dataset.open caches instances: the handler's open(name) returns this one.
+            targets.push(await getDataset.call(crawler, name));
+          } catch (openErr) {
+            logger.debug(`captureDatasetPushes: could not open dataset "${name}": ${openErr}`);
+          }
+        }
+        await warnDuplicateCrawlee(defaultDataset, logger);
+        const idOf = (d: unknown) => (d && typeof d === "object" ? (d as { id?: unknown }).id : undefined);
+        return installDatasetCapture(Object.getPrototypeOf(defaultDataset), (dataset) => {
+          // Only pushes made inside THIS crawler's handlers, to its default or listed datasets.
+          if (getCurrentContext()?.client !== client) return false;
+          const id = idOf(dataset);
+          return targets.some((t) => t === dataset || (id !== undefined && id === idOf(t)));
+        });
+      } catch (captureErr) {
+        logger.debug(`captureDatasetPushes: capture not installed: ${captureErr}`);
+        return undefined;
+      }
     };
 
     // Labels that bypass FetchBrain entirely (no recall/learn/brain).
@@ -1050,7 +1122,10 @@ export class FetchBrain {
           const bypassPush = context.pushData;
           if (bypassPush) {
             context.pushData = async (data: Record<string, unknown> | Record<string, unknown>[]) => {
-              const res = await bypassPush.call(context, data);
+              bypassContext.pushed.push(...(Array.isArray(data) ? data : [data]));
+              const res = await asyncContext.run({ ...bypassContext, inWrapperPush: true }, () =>
+                bypassPush.call(context, data),
+              );
               noteRecords(aLabel, recordCount(data));
               return res;
             };
@@ -1063,6 +1138,8 @@ export class FetchBrain {
             aiKnown: false,
             relearn: false,
             items: [],
+            pushed: [],
+            inWrapperPush: false,
             capture: captureFor(context, request as AnalyticsRequest, aLabel),
             records: (n) => noteRecords(aLabel, n),
           };
@@ -1204,7 +1281,12 @@ export class FetchBrain {
           use: async () => {
             if (aiResult.known && aiResult.data && originalPushData) {
               usedAIData = true;
-              await originalPushData.call(context, aiResult.data);
+              requestContext.servedFromMemory = true;
+              // Recalled data: never collected by the dataset capture patch.
+              const recalled = aiResult.data;
+              await asyncContext.run({ ...requestContext, inWrapperPush: true }, () =>
+                originalPushData.call(context, recalled),
+              );
               noteRecords(aLabel, recordCount(aiResult.data));
               if (config.debug) logger.debug(`Used brain data${urlSuffix(shownUrl())}`);
               await fireOnRecalled(aiResult.data);
@@ -1283,15 +1365,24 @@ export class FetchBrain {
         // time kept only the last — 500 learned, 100 recalled). Collecting also
         // keeps pushData off the network: the learn is queued after the handler.
         const learnItems: Record<string, unknown>[] = [];
+        // Every record the handler pushed (learned or not), for profiling.
+        const pushedItems: Record<string, unknown>[] = [];
         // With analytics on, pushes are also counted as records (learning on or off).
-        if (originalPushData && (config.learning !== false || collector)) {
+        // With dataset capture on, the wrapper is needed so its pushes are not collected twice.
+        if (originalPushData && (config.learning !== false || collector || captureOn)) {
           context.pushData = async (data: Record<string, unknown> | Record<string, unknown>[]) => {
+            const items = Array.isArray(data) ? data : [data];
             // Skip learning if the developer used brain data via use(), or the
             // brain already knows this URL (no need to re-learn).
             if (config.learning !== false && !usedAIData && (!aiResult.known || relearn)) {
-              learnItems.push(...(Array.isArray(data) ? data : [data]));
+              learnItems.push(...items);
             }
-            const res = await originalPushData.call(context, data);
+            if (!usedAIData) pushedItems.push(...items);
+            // Collected above: the dataset capture patch skips this push (scoped
+            // to this call, so a concurrent Dataset.pushData is still captured).
+            const res = await asyncContext.run({ ...requestContext, inWrapperPush: true }, () =>
+              originalPushData.call(context, data),
+            );
             noteRecords(aLabel, recordCount(data));
             return res;
           };
@@ -1306,6 +1397,8 @@ export class FetchBrain {
           aiKnown: aiResult.known,
           relearn,
           items: learnItems,
+          pushed: pushedItems,
+          inWrapperPush: false,
           ...(collector
             ? { capture: captureFor(context, request as AnalyticsRequest, aLabel), records: (n: number) => noteRecords(aLabel, n) }
             : {}),
@@ -1743,6 +1836,7 @@ export class FetchBrain {
         } catch (listenErr) {
           logger.debug(`Run end listeners skipped: ${listenErr}`);
         }
+        const stopDatasetCapture = captureOn ? await startDatasetCapture() : undefined;
         let status: RunStatus = "succeeded";
         try {
           const result = await originalRun(...args);
@@ -1761,6 +1855,11 @@ export class FetchBrain {
             events?.off?.("migrating", onMigrating);
           } catch (listenErr) {
             logger.debug(`Run end listeners skipped: ${listenErr}`);
+          }
+          try {
+            stopDatasetCapture?.();
+          } catch (captureErr) {
+            logger.debug(`captureDatasetPushes: uninstall failed: ${captureErr}`);
           }
           await finishRun(status);
         }
@@ -2101,15 +2200,21 @@ export async function pushData(
     // together once it succeeds (see the requestHandler wrapper).
     ctx.items.push(...(Array.isArray(data) ? data : [data]));
   }
+  if (ctx && !ctx.servedFromMemory) ctx.pushed.push(...(Array.isArray(data) ? data : [data]));
 
-  // Open named dataset if name provided and dataset has open method
-  if (datasetName && dataset.open) {
-    const namedDataset = await dataset.open(datasetName);
-    await namedDataset.pushData(data);
-  } else {
-    // Push to dataset directly (default or pre-opened instance)
-    await dataset.pushData(data);
-  }
+  const push = async () => {
+    // Open named dataset if name provided and dataset has open method
+    if (datasetName && dataset.open) {
+      const namedDataset = await dataset.open(datasetName);
+      await namedDataset.pushData(data);
+    } else {
+      // Push to dataset directly (default or pre-opened instance)
+      await dataset.pushData(data);
+    }
+  };
+  // Collected above: the dataset capture patch must not collect it again.
+  if (ctx) await asyncContext.run({ ...ctx, inWrapperPush: true }, push);
+  else await push();
   try {
     ctx?.records?.(Array.isArray(data) ? data.length : 1);
   } catch {

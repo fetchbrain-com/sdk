@@ -156,6 +156,21 @@ export interface FetchBrainConfig {
   skipLabels?: string[];
 
   /**
+   * Learn records a request handler writes to the crawler's dataset by any path —
+   * the static `Dataset.pushData`, `Actor.pushData`, `crawler.pushData`,
+   * `Dataset.open()` — not only `context.pushData` (default: false). Pushes outside
+   * a request handler (failedRequestHandler, after `run()`) are never learned.
+   * Crawlee 3 / apify 3.
+   */
+  captureDatasetPushes?: boolean;
+
+  /**
+   * Named datasets whose pushes are also learned when `captureDatasetPushes` is on
+   * (default: none — only the crawler's default dataset).
+   */
+  datasets?: string[];
+
+  /**
    * Recall requests in bulk as they are enqueued (default: true).
    *
    * In HttpCrawler/CheerioCrawler the HTTP fetch happens BEFORE the request handler runs,

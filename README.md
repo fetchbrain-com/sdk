@@ -247,6 +247,8 @@ interface FetchBrainConfig {
   learning?: boolean; // Teach the brain from scraped data (default: true)
   alwaysRun?: boolean | string | string[]; // Handlers that still run when a request is known (default: false)
   skipLabels?: string[]; // Labels that bypass FetchBrain entirely (default: none)
+  captureDatasetPushes?: boolean; // Learn records pushed by any path, e.g. static Dataset.pushData (default: false)
+  datasets?: string[]; // Named datasets also learned with captureDatasetPushes (default: none)
   preRecall?: boolean; // Recall requests in bulk as they're enqueued (default: true)
   onRecalled?: (event: RecalledEvent) => void | Promise<void>; // Per-record hook when recalled data is delivered
   extractForLearning?: (data: unknown) => Record<string, unknown>; // Transform each record before it is learned
@@ -552,12 +554,13 @@ unreachable.
 
 ## Learning with `Dataset.pushData`
 
-> **Important:** the brain learns only from `context.pushData()` or the
-> SDK's `pushData()` wrapper below. Data written with `Dataset.pushData()`
-> directly is not learned, so those requests stay unknown on future runs.
+> **Important:** by default the brain learns only from `context.pushData()` or
+> the SDK's `pushData()` wrapper below. Data written with `Dataset.pushData()`
+> directly is not learned, so those requests stay unknown on future runs — unless
+> you turn on [`captureDatasetPushes`](#capture-any-push-capturedatasetpushes).
 
 If you write with `Dataset.pushData()` instead of `context.pushData()`, use
-the wrapper so the brain learns from it:
+the wrapper (or `captureDatasetPushes`) so the brain learns from it:
 
 ```typescript
 import { FetchBrain, pushData } from "@fetchbrain.com/sdk";
@@ -581,6 +584,49 @@ const crawler = FetchBrain.enhance(
   { apiKey: process.env.FETCHBRAIN_API_KEY },
 );
 ```
+
+### Capture any push (`captureDatasetPushes`)
+
+Large scrapers often write with `Dataset.pushData`, `Actor.pushData` or
+`crawler.pushData` everywhere. Instead of changing every call, turn on
+`captureDatasetPushes` and the brain learns whatever a request handler writes
+to the crawler's dataset, by any path:
+
+```typescript
+const crawler = FetchBrain.enhance(new CheerioCrawler({ requestHandler }), {
+  apiKey: process.env.FETCHBRAIN_API_KEY,
+  captureDatasetPushes: true,
+  datasets: ["products"], // optional: named datasets that are learned too
+});
+```
+
+Learned (inside a request handler, while `crawler.run()` is running):
+
+- `context.pushData()`, the static `Dataset.pushData()`, `Actor.pushData()`
+  (apify 3, including with an event name), `crawler.pushData()` and
+  `(await Dataset.open()).pushData()` — all write to the crawler's default
+  dataset. Each record is learned once, however it was pushed.
+- Named datasets listed in `datasets`, e.g. `(await Dataset.open("products")).pushData()`.
+  The SDK opens each listed dataset when the run starts.
+
+Not learned (still written to your dataset as usual):
+
+- Named datasets not listed in `datasets`.
+- Pushes from `failedRequestHandler` or `errorHandler` (a failed request is never
+  learned), and pushes outside a request handler, such as after `run()` ends.
+- Recalled data you pushed with `context.brain.use()`.
+- Pushes from another crawler that did not turn the option on, and pushes to a
+  dataset of a different storage configuration than the crawler's (for example a
+  crawler built with its own `Configuration` while you call the static
+  `Dataset.pushData`, which uses the global one).
+
+The same rules as `context.pushData` apply: a page's records are learned together
+once its handler succeeds. The option never changes what is written to your
+dataset, and a FetchBrain error never fails a push. It works by wrapping
+Crawlee's `Dataset.prototype.pushData` while `crawler.run()` is running (removed
+when the last enhanced run ends). Supported on Crawlee 3 and apify 3; Crawlee 4
+is not supported yet. If two copies of `crawlee` are installed, the SDK warns
+once at run start: deduplicate them (`npm ls crawlee`).
 
 ## No Crawlee? No problem
 

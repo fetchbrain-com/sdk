@@ -40,6 +40,8 @@ interface FetchBrainConfig {
   learning?: boolean; // Enable auto-learning (default: true)
   alwaysRun?: boolean | string | string[]; // Which handlers to run (default: false)
   skipLabels?: string[]; // Labels that bypass FetchBrain entirely (default: none)
+  captureDatasetPushes?: boolean; // Learn records pushed by any path, e.g. static Dataset.pushData (default: false)
+  datasets?: string[]; // Named datasets also learned with captureDatasetPushes (default: none)
   refreshOnRebuild?: boolean; // Only reuse data from the same build (default: false)
   timeout?: number; // Recall timeout in ms (default: 1500)
   debug?: boolean; // Enable debug logging (default: false)
@@ -87,6 +89,20 @@ interface FetchBrainConfig {
   no `context.brain`. For dynamic requests (search, pagination) that must
   always run live and aren't worth remembering. See
   [Skip Labels](/docs/sdk/skip-labels).
+</ParamField>
+
+<ParamField body="captureDatasetPushes" type="boolean" default="false">
+  Learn what a request handler writes to the crawler's default dataset by any
+  path — the static `Dataset.pushData()`, `Actor.pushData()` (apify 3),
+  `crawler.pushData()`, `Dataset.open()` — not only `context.pushData()`. Each
+  record is learned once. Pushes from `failedRequestHandler`/`errorHandler` or
+  outside a request handler are never learned, and what lands in your dataset
+  never changes. Crawlee 3 / apify 3 (Crawlee 4 is not supported yet).
+</ParamField>
+
+<ParamField body="datasets" type="string[]">
+  Named datasets whose pushes are also learned when `captureDatasetPushes` is
+  on. Default: none — only the crawler's default dataset.
 </ParamField>
 
 <ParamField body="refreshOnRebuild" type="boolean" default="false">
