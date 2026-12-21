@@ -654,6 +654,8 @@ FetchBrain.enhance(crawler, {
 A page whose records all match counts as failed in the run report. Keys are cut to 64
 characters, and a run keeps up to 49 distinct keys, the rest counted as `"other"`. Your dataset
 is never changed. If `isError` throws, the record is treated as not an error.
+`errorKey` values are sent to FetchBrain in the run report, so return a category (`"not_found"`,
+`"captcha"`), never a sensitive record value such as an email, a name or an id.
 
 ## Data health
 
@@ -703,6 +705,12 @@ Unlabeled records are profiled per record shape. A label keeps up to 100 fields
 (contract fields first); a run profiles up to 50 labels. If the account has more active
 scrapers than its plan includes, the profile is not stored; the SDK says so once per run
 and the crawl carries on.
+
+FetchBrain's limits on profile reports: 20 new labels per scraper per day (each build
+counts its labels separately), 60 reports an hour per scraper, and an hourly cap per
+account that scales with the plan. Over a limit the report is accepted but not stored,
+and the crawl carries on; drift compares fill rates, so a dropped report only thins the
+day's sample.
 
 ## No Crawlee? No problem
 
@@ -798,7 +806,9 @@ scraper quietly stops extracting something.
 - **Drift**: a field that used to be filled on most pages of a label and now
   isn't (for example `price` going from 95% filled to 0%), a field that went
   missing, or a field whose type changed. Each finding prints a warning at the
-  end of the run, such as `drift [DETAIL] price: filled 95% → 0%`. The same warning (label, field and kind) is shown once per process even if it recurs in a later `run()`; the email and dashboard still reflect it.
+  profile flush that reports it (run end, hourly on long runs, abort or migration), such as
+  `drift [DETAIL] price: filled 95% → 0%`. The same warning (label, field and kind) is shown
+  once per run; the email and dashboard still reflect it.
 - **Unhealthy runs**: a large share of a label's pages pushed no data or
   failed, such as `40% of DETAIL pages pushed no data`.
 
@@ -938,7 +948,8 @@ or route those requests through `skipLabels`, which sends nothing for them.
 
 `ask()` sends your question and options. At the end of a run the SDK also sends a small
 [run report](#run-report): run id, how the run ended, start/end timestamps, scraped/learned/recalled
-counts, requests skipped, late recalls and bypassed counts, per-label page counts, and a build id only with `refreshOnRebuild`
+counts, requests skipped, late recalls and bypassed counts, per-label page counts, with `isError` the count of error
+records per `errorKey` (keys cut to 64 characters, at most 50), and a build id only with `refreshOnRebuild`
 (`reportRuns: false` turns it off).
 
 The [Data health](#data-health) profile (`POST /v1/profiles`, at run end, hourly on long

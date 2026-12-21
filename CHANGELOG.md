@@ -22,8 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `POST /v1/profiles` at run end, every hour on long runs, and on Crawlee's `aborting` / `migrating` events.
   By default only pages whose records are learned are profiled; `profiles: true` also profiles `learning: false`
   and `skipLabels` pages, `profiles: false` turns it off. `isError` records are left out, and keys that look like data
-  (URLs, emails, UUIDs, long digit runs) are sent as `<key>`. Drift and contract findings in the reply are logged once
-  per run. A report that could not be delivered is sent again with the next one; a report the server stored but whose
+  (URLs, emails, UUIDs, long digit runs) are sent as `<key>`. Drift warnings print at each profile flush (run end,
+  hourly, abort/migrate), each finding once per run. A report that could not be delivered is sent again with the next one; a report the server stored but whose
   reply was lost may be counted twice, and data left undelivered after a failed run-end report goes out only if the
   same process runs again (under that run's id), otherwise it is lost.
 - `contracts`: fields each label must fill (`required`, `minFill`), checked on every profile report once a label has
@@ -37,10 +37,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Profiles (field fill rates and types) are now built by the SDK and sent once per run (and hourly on long runs),
   instead of being computed from learned records. `alwaysRun` pages re-scraped while known are profiled too.
-- `FetchBrain.learn(request, data)` replaces `learn({ url, data })`: the first argument is the request
-  (`url`, optional `method`, `uniqueKey`, `userData`, …), so non-GET requests and explicit `uniqueKey`s get their own memory.
+- **Breaking:** `FetchBrain.learn(request, data)` replaces `learn({ url, data })`, and the old call no longer works.
+  The first argument is the request (`url`, optional `method`, `uniqueKey`, `userData`, …), so non-GET requests and
+  explicit `uniqueKey`s get their own memory.
 - Requests added with `context.addRequests()` and (async) iterables passed to `crawler.addRequests()` /
-  `crawler.run(requests)` are pre-recalled at enqueue time, streamed slice by slice.
+  `crawler.run(requests)` are pre-recalled at enqueue time, streamed slice by slice. Metering: each pre-recalled
+  request counts as a recall lookup when it is enqueued (as the handler-time recall did), including requests Crawlee
+  later drops as duplicates. The same request enqueued again in one run (for example from several handlers) is
+  pre-recalled once.
+- Data health (drift, empty-page run flags) goes quiet without profiles — `profiles: false`, `learning: false` without
+  `profiles: true`, or an older SDK — once stored profiles age out (30 days).
 
 ### Fixed
 - `context.pushData(data, datasetIdOrName)` now writes to the named dataset. Previously, with learning on (the

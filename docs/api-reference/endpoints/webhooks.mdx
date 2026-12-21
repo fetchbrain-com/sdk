@@ -15,8 +15,8 @@ Saving always creates a new secret, so saving over an existing endpoint rotates 
 | `type` | Sent when |
 |---|---|
 | `drift` | A scraper's output no longer matches what it usually learns |
-| `contract_breach` | A field falls below the minimum fill you set in the scraper's data contract |
-| `run_flag` | A run had too many pages that pushed no data or failed |
+| `contract_breach` | A field falls below the minimum fill you set in the scraper's data contract (`minFill`), or a `required` field is missing from some records |
+| `run_flag` | A run had too many pages that pushed no data or failed (30% or more of a label's pages, once it has 20) |
 | `test` | You pressed **Send test** |
 
 Each alert covers one scraper label for one day.
@@ -37,29 +37,31 @@ Each alert covers one scraper label for one day.
 
 - `items[].kind` is `fill_drop`, `missing`, `type_changed` or `contract` for
   `drift` and `contract_breach`. For `contract`, `from` is the minimum fill you
-  set and `to` the fill seen (both 0 to 1).
+  set (1 for a `required` field) and `to` the fill seen (both 0 to 1).
 - For `run_flag`, items look like `{ "kind": "empty_pages", "rate": 0.4 }` or
-  `{ "kind": "failed_pages", "rate": 0.2 }`.
+  `{ "kind": "failed_pages", "rate": 0.35 }` (flagged from 0.3).
+- `scraper` is the scraper's display name (a named scraper shows its name).
 - Field names only: no scraped values are ever included.
 
-The request carries `X-FetchBrain-Event` (the `type`) and `X-FetchBrain-Signature`.
+Every request, in either format, carries `X-FetchBrain-Event` (the `type`) and `X-FetchBrain-Signature`.
 
 ## Slack format
 
 Choose **Slack** as the format and use a Slack incoming webhook URL. The body is
 `{ "text": "..." }` with a short summary and a link to the scraper page. Slack
-requests are not signed with a header you need to check (Slack's URL is the
-credential), so keep that URL private.
+requests are signed like JSON ones, but Slack ignores the headers: there the URL is
+the credential, so keep it private.
 
 ## Verify the signature
 
-JSON requests carry:
+Every request carries:
 
 ```
 X-FetchBrain-Signature: t=<unix seconds>,v1=<hex>
 ```
 
-`v1` is the HMAC-SHA256 of `t + "." + rawBody`, keyed with your secret. Verify it
+`v1` is the hex HMAC-SHA256 of `t + "." + rawBody`, keyed with your whole secret
+string (including the `whsec_` prefix) as UTF-8 bytes. Verify it
 against the **raw** request body (before any JSON parsing), compare in constant
 time, and reject old timestamps to stop replays.
 
@@ -81,12 +83,17 @@ Answer with any `2xx` status once the request is verified.
 
 ## Delivery
 
-- HTTPS URLs only. Private and local addresses are refused.
-- Redirects are not followed: give the final URL.
+- HTTPS URLs on the default port only, with a public hostname. Refused: IP
+  addresses, single-label hosts (`https://intranet/`), local and private names
+  (`localhost`, `.local`, `.internal`, …), non-default ports, and credentials in
+  the URL (`https://user:pass@…`).
+- Redirects are not followed: give the final URL. A `3xx` answer is not retried.
 - Each attempt times out after 5 seconds.
-- At most 60 deliveries per account per hour, counting retries and test sends.
-- A `5xx`, `408`, `429` or timeout is retried, up to 5 times with growing delays.
-  Other `4xx` answers are not retried.
+- At most 60 deliveries per account per hour, counting retries and test sends. A
+  failing endpoint can use up to 6 of the hour's 60 slots per alert (the first
+  attempt and 5 retries).
+- A `5xx`, `408`, `429`, network error or timeout is retried, up to 5 times with
+  growing delays. Other `4xx` answers are not retried.
 - Sending a test is limited to 5 per minute.
 
 ## Manage it over the API
@@ -96,6 +103,6 @@ These endpoints use the same authentication as the rest of the API.
 | Request | Does |
 |---|---|
 | `GET /v1/webhooks` | `{ "webhook": { "url", "format", "createdAt" } }`, or `null`. The `url` is masked. |
-| `PUT /v1/webhooks` | Body `{ "url", "format": "json" \| "slack" }`. Returns `{ url, format, secret }`: the only time the secret is shown. |
+| `PUT /v1/webhooks` | Body `{ "url", "format": "json" \| "slack" }`. Returns `{ url, format, secret }`: the only time the secret is shown. A URL containing `…` (the masked value `GET` returns) is refused with `400`: send the full URL. |
 | `DELETE /v1/webhooks` | Removes the endpoint. |
-| `POST /v1/webhooks/test` | Sends one signed `test` event. Returns `{ "delivered", "status"? }`. |
+| `POST /v1/webhooks/test` | Sends one signed `test` event. Returns `{ "delivered", "status"?, "error"? }`; `error` is `invalid_url`, `network` or `rate_limited` (the hour's 60 deliveries are used). `404` when no endpoint is set, `429` past 5 tests a minute. |
