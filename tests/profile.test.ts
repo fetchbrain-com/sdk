@@ -249,6 +249,10 @@ describe("URL-like keys", () => {
     expect(fieldSegment("https://x.y/z")).toBe("<key>");
     expect(fieldSegment("www.a.com")).toBe("<key>");
     expect(fieldSegment("shop.example.com")).toBe("<key>");
+    for (const k of ["my_site.com", "john_smith.io", "a$b.com", "foo_bar.example.com", "page.html", "index.php"]) {
+      expect(fieldSegment(k)).toBe("<key>");
+    }
+    expect(fieldSegment("price_amount")).toBe("price_amount");
   });
 });
 
