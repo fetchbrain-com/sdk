@@ -657,7 +657,8 @@ is never changed. If `isError` throws, the record is treated as not an error.
 
 ## Data health
 
-Every run, the SDK profiles the records your handlers push on pages it learns from: per request label, how
+Every run, the SDK profiles the records your handlers push on pages it learns from (and on known pages
+re-scraped with `alwaysRun`): per request label, how
 many records there were, and for each field (nested paths to depth 3, arrays as
 `items[]`) how many records filled it and its type. **Field names and counts, never
 values.** Error records (`isError`) are left out. The profile goes to FetchBrain at
@@ -952,6 +953,11 @@ a UUID or an id (6 or more digits in a row); any other key is sent as the placeh
 `<key>`. A nested object with more than 30 keys is not descended into. Keys that pass
 this check (for example a short product code) are still sent as field names.
 `profiles: false` turns it off.
+
+A profile report that could not be delivered (outage, timeout) is kept and sent again with
+the next one. A report the server stored but whose reply never reached the SDK may be
+counted twice. Data left undelivered after a failed run-end report goes out only if the
+same process runs again (under that later run's id); otherwise it is lost.
 
 ## Testing
 

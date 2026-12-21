@@ -241,3 +241,14 @@ describe("field names that look like data", () => {
   });
 });
 
+describe("URL-like keys", () => {
+  it("keeps names that merely start with http; folds URLs and www hosts", async () => {
+    const { fieldSegment } = await import("../src/profile");
+    expect(fieldSegment("httpStatus")).toBe("httpStatus");
+    expect(fieldSegment("https_only")).toBe("https_only");
+    expect(fieldSegment("https://x.y/z")).toBe("<key>");
+    expect(fieldSegment("www.a.com")).toBe("<key>");
+    expect(fieldSegment("shop.example.com")).toBe("<key>");
+  });
+});
+

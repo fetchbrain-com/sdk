@@ -23,7 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   By default only pages whose records are learned are profiled; `profiles: true` also profiles `learning: false`
   and `skipLabels` pages, `profiles: false` turns it off. `isError` records are left out, and keys that look like data
   (URLs, emails, UUIDs, long digit runs) are sent as `<key>`. Drift and contract findings in the reply are logged once
-  per run. A report that could not be delivered is sent again with the next one.
+  per run. A report that could not be delivered is sent again with the next one; a report the server stored but whose
+  reply was lost may be counted twice, and data left undelivered after a failed run-end report goes out only if the
+  same process runs again (under that run's id), otherwise it is lost.
 - `contracts`: fields each label must fill (`required`, `minFill`), checked on every profile report once a label has
   20 records; breaches are sent with the profile, and a contract finding in FetchBrain's reply is logged at that flush
   as `⚠️ contract [label] field: filled X% (min Y%)`.

@@ -101,7 +101,8 @@ export const KEY_PLACEHOLDER = "<key>";
 const FIELD_SEGMENT = /^[A-Za-z0-9_$@.-]{1,64}$/;
 const UUID_LIKE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const EMAIL_LIKE = /^[^@]+@[^@]+\.[^@]+$/;
-const URL_LIKE = /^(https?|www\.)|\.(com|net|org|io|co|de|uk|fr|es|it|nl|ro|ae|info|biz|app|dev|shop|html?|php)$/i;
+// A scheme, a www. host, or a dotted host ending in a common TLD (not names like `httpStatus`).
+const URL_LIKE = /:\/\/|^www\.|^([a-z0-9-]+\.)+(com|net|org|io|co|de|uk|fr|es|it|nl|ro|ae|info|biz|app|dev|shop)$/i;
 const LONG_DIGITS = /\d{6,}/;
 
 /**
