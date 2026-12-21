@@ -31,15 +31,15 @@ async function main() {
 
   // Teach the brain some data
   console.log('\n=== Teaching brain ===');
-  const learnResult = await brain.learn({
-    url: testUrl,
-    data: {
+  const learnResult = await brain.learn(
+    { url: testUrl },
+    {
       title: 'Test Product',
       price: 29.99,
       currency: 'USD',
       inStock: true,
     },
-  });
+  );
   console.log('Learn result:', learnResult);
 
   // Second recall - brain knows now

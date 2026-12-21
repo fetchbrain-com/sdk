@@ -142,7 +142,7 @@ describe("pre-recall on addRequests", () => {
     expect(callerArray[1]).toBe("https://site/p/3"); // string entry untouched
   });
 
-  it("iterable input (generators from Crawlee context helpers) is materialized and pre-recalled", async () => {
+  it("iterable input (generators from Crawlee context helpers) is pre-recalled and fed to Crawlee lazily", async () => {
     const api = createFakeApi(new Map());
     stubFetch(api.fetchImpl as any);
 
@@ -155,7 +155,7 @@ describe("pre-recall on addRequests", () => {
     await enhanced.addRequests(gen(), { forefront: true });
 
     expect(api.recallCalls()).toHaveLength(1);
-    expect(Array.isArray(addRequestsArgs[0][0])).toBe(true);
+    expect(typeof (addRequestsArgs[0][0] as any)[Symbol.asyncIterator]).toBe("function");
     expect(addRequestsArgs[0][1]).toEqual({ forefront: true });
   });
 

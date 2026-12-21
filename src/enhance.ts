@@ -1886,12 +1886,38 @@ export class FetchBrain {
         }
       };
 
+      // Never mutate caller-owned inputs: a startRequests array reused for a second
+      // run (or shared between crawlers) must not carry this run's stash into the
+      // next. Strings are normalized, plain option objects shallow-cloned; Crawlee
+      // Request instances pass through as-is (cloning would drop their internal
+      // state) and are the one case annotated in place.
+      const normalizeRequest = (r: unknown): unknown => {
+        if (typeof r === "string") return { url: r };
+        if (r && typeof r === "object" && Object.getPrototypeOf(r) === Object.prototype) {
+          return { ...r };
+        }
+        return r;
+      };
+      // Pre-recall a slice, except requests Crawlee will drop for crawl depth
+      // (context.addRequests marks children with crawlDepth): recalling them would
+      // meter pages that are never crawled.
+      const preRecallEligible = async (slice: unknown[], retryOnBlocked: boolean) => {
+        const max = (crawlerAny as { maxCrawlDepth?: number }).maxCrawlDepth;
+        const eligible =
+          max === undefined
+            ? slice
+            : slice.filter((r) => {
+                const depth = (r as { crawlDepth?: unknown } | null)?.crawlDepth;
+                return !(typeof depth === "number" && depth > max);
+              });
+        if (eligible.length > 0) await preRecallSlice(eligible, retryOnBlocked);
+      };
+      // How long a partly filled slice waits on a slow (async) source before it
+      // is recalled and handed to Crawlee anyway.
+      const ITERABLE_FLUSH_MS = 50;
+
       crawlerAny.addRequests = async (requestsIn: unknown, options?: unknown) => {
-        // Crawlee's context.addRequests()/enqueue helpers hand over generators:
-        // materialize sync/async iterables so they take the same pre-recall path
-        // (and its slicing) as arrays. A throwing iterable throws here, as it
-        // would inside Crawlee.
-        let requests = requestsIn;
+        const requests = requestsIn;
         const iterable = requestsIn as { [Symbol.iterator]?: unknown; [Symbol.asyncIterator]?: unknown } | null;
         if (
           iterable &&
@@ -1899,9 +1925,65 @@ export class FetchBrain {
           !Array.isArray(iterable) &&
           (typeof iterable[Symbol.iterator] === "function" || typeof iterable[Symbol.asyncIterator] === "function")
         ) {
-          const all: unknown[] = [];
-          for await (const r of requestsIn as AsyncIterable<unknown>) all.push(r);
-          requests = all;
+          // Crawlee's context.addRequests() hands over a generator. Never drain it
+          // up front (it may be long or endless): pull PRE_RECALL_SLICE at a time,
+          // pre-recall each slice and feed Crawlee lazily. A source error is
+          // thrown inside the generator Crawlee iterates, so it surfaces as it
+          // would without FetchBrain.
+          const retryOnBlocked = Boolean((crawlerAny as { retryOnBlocked?: boolean }).retryOnBlocked);
+          const state = { gaveUp: false };
+          let started = false;
+          const lazyFromIterable = async function* () {
+            started = true;
+            const it: AsyncIterator<unknown> =
+              typeof iterable![Symbol.asyncIterator] === "function"
+                ? (requestsIn as AsyncIterable<unknown>)[Symbol.asyncIterator]()
+                : (async function* () {
+                    yield* requestsIn as Iterable<unknown>;
+                  })();
+            let pending: Promise<IteratorResult<unknown>> | null = null;
+            let done = false;
+            let buffer: unknown[] = [];
+            try {
+              while (!done) {
+                pending ??= it.next();
+                let step: IteratorResult<unknown> | "timeout";
+                if (buffer.length > 0) {
+                  let timer: ReturnType<typeof setTimeout> | undefined;
+                  const timeout = new Promise<"timeout">((r) => {
+                    timer = setTimeout(() => r("timeout"), ITERABLE_FLUSH_MS);
+                  });
+                  step = await Promise.race([pending, timeout]);
+                  clearTimeout(timer);
+                } else {
+                  step = await pending;
+                }
+                if (step !== "timeout") {
+                  pending = null;
+                  if (step.done) done = true;
+                  else buffer.push(normalizeRequest(step.value));
+                }
+                if (buffer.length >= PRE_RECALL_SLICE || (buffer.length > 0 && (done || step === "timeout"))) {
+                  const slice = buffer;
+                  buffer = [];
+                  await waitForStashRoom(slice.length, state);
+                  await preRecallEligible(slice, retryOnBlocked);
+                  yield* slice;
+                }
+              }
+            } finally {
+              if (!done) void it.return?.(undefined)?.catch?.(() => {});
+            }
+          };
+          try {
+            return await originalAddRequests(lazyFromIterable(), options);
+          } catch (err) {
+            // Crawlee < 3.13.9 rejects iterable input before pulling anything: only
+            // then (nothing consumed) hand it the caller's own input unchanged.
+            if (started || !isIterableInputRejection(err)) throw err;
+            logger.debug("preRecall: this Crawlee version does not accept lazy request lists; passing through");
+            return originalAddRequests(requestsIn, options);
+          }
         }
         if (!Array.isArray(requests) || requests.length === 0) {
           return originalAddRequests(requests, options);
@@ -1914,21 +1996,10 @@ export class FetchBrain {
         const retryOnBlocked = Boolean(
           (crawlerAny as { retryOnBlocked?: boolean }).retryOnBlocked,
         );
-        // Never mutate caller-owned inputs: a startRequests array reused for a second
-        // run (or shared between crawlers) must not carry this run's stash into the
-        // next. Strings are normalized, plain option objects shallow-cloned; Crawlee
-        // Request instances pass through as-is (cloning would drop their internal
-        // state) and are the one case annotated in place.
-        const batch: unknown[] = requests.map((r) => {
-          if (typeof r === "string") return { url: r };
-          if (r && typeof r === "object" && Object.getPrototypeOf(r) === Object.prototype) {
-            return { ...r };
-          }
-          return r;
-        });
+        const batch: unknown[] = requests.map(normalizeRequest);
 
         if (batch.length <= PRE_RECALL_SLICE) {
-          await preRecallSlice(batch, retryOnBlocked);
+          await preRecallEligible(batch, retryOnBlocked);
           return originalAddRequests(batch, options);
         }
 
@@ -1943,7 +2014,7 @@ export class FetchBrain {
           for (let i = 0; i < batch.length; i += PRE_RECALL_SLICE) {
             const slice = batch.slice(i, i + PRE_RECALL_SLICE);
             await waitForStashRoom(slice.length, state);
-            await preRecallSlice(slice, retryOnBlocked);
+            await preRecallEligible(slice, retryOnBlocked);
             yield* slice;
           }
         }
@@ -1964,7 +2035,7 @@ export class FetchBrain {
           // handler time (the same outcome eviction gave before lazy lists existed).
           const eager = batch.slice(0, MAX_STASH_ENTRIES);
           for (let i = 0; i < eager.length && stashBytes < stashBytesCap; i += PRE_RECALL_SLICE) {
-            await preRecallSlice(eager.slice(i, i + PRE_RECALL_SLICE), retryOnBlocked);
+            await preRecallEligible(eager.slice(i, i + PRE_RECALL_SLICE), retryOnBlocked);
           }
           return originalAddRequests(batch, options);
         }

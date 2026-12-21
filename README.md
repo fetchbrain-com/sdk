@@ -326,7 +326,9 @@ Things to know:
   },
   ```
 - **Metering** — known recalls are counted at enqueue time, so a known
-  duplicate that the queue later drops still counts.
+  request that Crawlee later drops (a queue duplicate, `maxRequestsPerCrawl`)
+  may still count as a recall. Requests added with `context.addRequests()`
+  beyond `maxCrawlDepth` are not recalled.
 - **Snapshot semantics** — the recall result is as of enqueue time. Anything
   learned between enqueue and execution isn't picked up; the request is
   simply scraped and re-learned.
