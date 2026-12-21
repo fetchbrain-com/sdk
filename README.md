@@ -632,6 +632,24 @@ when the last enhanced run ends). Supported on Crawlee 3 and apify 3; Crawlee 4
 is not supported yet. If two copies of `crawlee` are installed, the SDK warns
 once at run start: deduplicate them (`npm ls crawlee`).
 
+### Keep error records out (`isError`)
+
+Scrapers often push error rows (a 404 marker, a "not found" record) into the dataset.
+Tell FetchBrain which records those are and they are never learned; the run report
+counts them per key instead:
+
+```typescript
+FetchBrain.enhance(crawler, {
+  apiKey: process.env.FETCHBRAIN_API_KEY,
+  isError: (record) => record.status === "error",
+  errorKey: (record) => String(record.reason), // default: "error"
+});
+```
+
+A page whose records all match counts as failed in the run report. Keys are cut to 64
+characters, and past 50 distinct keys in a run new ones count as `"other"`. Your dataset
+is never changed. If `isError` throws, the record is treated as not an error.
+
 ## No Crawlee? No problem
 
 ```typescript

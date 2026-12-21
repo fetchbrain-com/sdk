@@ -270,12 +270,12 @@ export class FetchBrainClient {
   private config: Required<
     Omit<
       FetchBrainConfig,
-      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection" | "analytics" | "captureDatasetPushes" | "datasets"
+      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection" | "analytics" | "captureDatasetPushes" | "datasets" | "isError" | "errorKey"
     >
   > &
     Pick<
       FetchBrainConfig,
-      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection" | "analytics" | "captureDatasetPushes" | "datasets"
+      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection" | "analytics" | "captureDatasetPushes" | "datasets" | "isError" | "errorKey"
     >;
   private circuitBreaker: CircuitBreaker;
   /**

@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Added
+- `isError` / `errorKey`: keep error records (404 rows, "not found" markers) out of memory. Records `isError`
+  matches are never learned and are counted per `errorKey` (default `"error"`) in the run report; a page whose
+  records all match counts as failed. A throwing `isError` means "not an error".
 - `captureDatasetPushes` (default off): learn what a request handler writes to the crawler's dataset by any path —
   the static `Dataset.pushData`, `Actor.pushData` (apify 3), `crawler.pushData`, `Dataset.open()` — not only
   `context.pushData`. Each record is learned once. Pushes from `failedRequestHandler`/`errorHandler` or outside a

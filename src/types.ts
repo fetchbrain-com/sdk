@@ -65,6 +65,8 @@ export interface RunReport {
   /** Pages handled outside FetchBrain (`skipLabels`). Per run() call. */
   bypassed?: number;
   labels?: Record<string, RunLabelCounts>;
+  /** Error records (`isError`) per `errorKey`; at most 50 keys, keys up to 64 characters. */
+  errors?: Record<string, number>;
   /** Salted buyer hash (same as on analytics events). Omitted without a user id and account salt. */
   client?: string;
   /** Present only when analytics ran for this run. */
@@ -154,6 +156,19 @@ export interface FetchBrainConfig {
    * A label listed in both `skipLabels` and `alwaysRun` is bypassed.
    */
   skipLabels?: string[];
+
+  /**
+   * Mark a pushed record as an error record (a 404 row, a "not found" marker). Error
+   * records are never learned and are counted per `errorKey` in the run report; a page
+   * whose records all match counts as failed. A throwing function means "not an error".
+   */
+  isError?: (record: Record<string, unknown>) => boolean;
+
+  /**
+   * The report key an error record is counted under (default: `"error"`). Keys are cut to
+   * 64 characters; past 50 distinct keys in a run, new ones count as `"other"`.
+   */
+  errorKey?: (record: Record<string, unknown>) => string;
 
   /**
    * Learn records a request handler writes to the crawler's dataset by any path —

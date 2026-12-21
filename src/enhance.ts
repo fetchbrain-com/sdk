@@ -22,6 +22,7 @@ import {
   usageLimitLabel,
 } from "./client";
 import { createLogger } from "./logger";
+import { splitErrors, mergeErrorCounts } from "./profile";
 import { installDatasetCapture, setCaptureDebug } from "./capture";
 import { getPlatformBuildId } from "./native-context";
 import type { AnalyticsQueue, Collector } from "./analytics/collector";
@@ -657,6 +658,8 @@ export class FetchBrain {
       }
       return counts;
     };
+    // Error records (isError) counted per key for the run report.
+    const runErrors = new Map<string, number>();
     // Background learns whose result has not been counted into runStats yet.
     const pendingLearns = new Set<Promise<void>>();
 
@@ -1457,8 +1460,17 @@ export class FetchBrain {
           logger.debug(`Run stats skipped: ${countErr}`);
         }
 
-        // A page we would have learned from that pushed nothing counts as empty.
-        if (
+        // Error records (isError) never reach memory; they are counted per key.
+        // Applied once, to the final list, so every push path is covered.
+        const split = splitErrors(learnItems, config, logger);
+        const toLearn = split.ok;
+        if (split.errors.size > 0) mergeErrorCounts(runErrors, split.errors);
+
+        // A page we would have learned from that pushed nothing counts as empty;
+        // one whose records were all errors counts as failed.
+        if (counts && learnItems.length > 0 && toLearn.length === 0) {
+          counts.failed++;
+        } else if (
           counts &&
           learnItems.length === 0 &&
           originalPushData &&
@@ -1472,16 +1484,16 @@ export class FetchBrain {
         // Learn only a page whose handler SUCCEEDED (a throw above skips this, so a
         // half-parsed page is never remembered). Not awaited: the learn batcher
         // sends it in the background and run() flushes whatever is still pending.
-        if (learnItems.length > 0 && !usedAIData && (!aiResult.known || relearn)) {
+        if (toLearn.length > 0 && !usedAIData && (!aiResult.known || relearn)) {
           // When the background backlog is full (API slower than the crawl), hold
           // this handler briefly so the crawl slows to the API's pace. Bounded:
           // past the wait the learn is dropped, never the crawl stalled.
           await client.waitForLearnRoom(LEARN_ROOM_WAIT_MS);
           const pending = client
-            .learn(rawRequest, learnItems.length === 1 ? learnItems[0] : learnItems)
+            .learn(rawRequest, toLearn.length === 1 ? toLearn[0] : toLearn)
             .then((res) => {
               // Count only what the API accepted (not refused, oversized, paused).
-              if (res.status !== "rejected") runStats.learned += learnItems.length;
+              if (res.status !== "rejected") runStats.learned += toLearn.length;
             })
             .catch((learnErr) => logger.debug(`Learn failed: ${learnErr}`));
           pendingLearns.add(pending);
@@ -1820,6 +1832,7 @@ export class FetchBrain {
                   lateRecalls: observe ? changes.known : run.lateRecalls,
                   bypassed: run.bypassed,
                   labels,
+                  ...(runErrors.size > 0 ? { errors: Object.fromEntries(runErrors) } : {}),
                   ...(reportClient ? { client: reportClient } : {}),
                   ...(reportAnalytics ? { analytics: reportAnalytics } : {}),
                 });

@@ -198,9 +198,16 @@ app.post("/v1/learn", (req, res) => {
  * POST /v1/runs - End-of-run report (counts only); the mock never flags.
  */
 app.post("/v1/runs", (req, res) => {
-  const body = req.body as { runId?: unknown };
+  const body = req.body as { runId?: unknown; errors?: unknown };
   if (typeof body?.runId !== "string" || body.runId.length === 0) {
     return res.status(400).json({ error: "runId is required" });
+  }
+  if (body.errors !== undefined) {
+    const e = body.errors;
+    const entries = e !== null && typeof e === "object" && !Array.isArray(e) ? Object.entries(e) : null;
+    if (!entries || entries.length > 50 || entries.some(([k, v]) => k.length > 64 || !Number.isInteger(v) || (v as number) < 0)) {
+      return res.status(400).json({ error: "errors must be an object of up to 50 keys with non-negative integer counts" });
+    }
   }
   res.status(201).json({ status: "recorded", flags: [] });
 });
