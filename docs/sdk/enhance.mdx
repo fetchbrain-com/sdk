@@ -44,6 +44,9 @@ interface FetchBrainConfig {
   datasets?: string[]; // Named datasets also learned with captureDatasetPushes (default: none)
   isError?: (record) => boolean; // Error records are not learned; counted per key in the run report
   errorKey?: (record) => string; // Report key for an error record (default: "error")
+  profiles?: boolean; // Send Data health profiles: field names and counts, never values (default: true)
+  contracts?: Record<string, { required?: string[]; minFill?: Record<string, number> }>; // Fields each label must fill
+  profileOnly?: boolean; // No recall, no learning; only profiles and run reports are sent (default: false)
   refreshOnRebuild?: boolean; // Only reuse data from the same build (default: false)
   timeout?: number; // Recall timeout in ms (default: 1500)
   debug?: boolean; // Enable debug logging (default: false)
@@ -117,6 +120,29 @@ interface FetchBrainConfig {
 <ParamField body="errorKey" type="(record) => string" default='() => "error"'>
   The run-report key an error record is counted under. Keys are cut to 64
   characters; a run keeps up to 49 distinct keys, the rest counted as `"other"`.
+</ParamField>
+
+<ParamField body="profiles" type="boolean" default="true">
+  Profile the records your handlers push, per label: record count, and per field
+  (nested paths to depth 3, arrays as `items[]`) how many records filled it and
+  its type. **Field names and counts, never values.** Sent to `POST /v1/profiles`
+  at run end, every hour on long runs, and on Crawlee's `aborting` / `migrating`
+  events. Drives Data health: drift and contracts. Error records (`isError`) are
+  left out.
+</ParamField>
+
+<ParamField body="contracts" type="Record<string, { required?: string[]; minFill?: Record<string, number> }>">
+  Fields each label must fill, checked on every profile report once a label has
+  20 records. `required` fields must be filled in every record; `minFill` sets a
+  minimum fill rate (0..1) per field path. A breach travels with the profile,
+  alerts like drift and prints `⚠️ contract [DETAIL] price: filled 80% (min 95%)`.
+</ParamField>
+
+<ParamField body="profileOnly" type="boolean" default="false">
+  Monitor data health without sending any record: no recall, no learning, every
+  handler runs; only profiles, contract breaches and the run report are sent.
+  Overrides `recall` and `learning`. Such a scraper has no learned or changed
+  counts, no Changes and nothing to Ask about.
 </ParamField>
 
 <ParamField body="refreshOnRebuild" type="boolean" default="false">

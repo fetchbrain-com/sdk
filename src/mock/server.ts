@@ -213,6 +213,24 @@ app.post("/v1/runs", (req, res) => {
 });
 
 /**
+ * POST /v1/profiles - Run-level profile report (field names and counts only);
+ * the mock stores nothing and never reports drift.
+ */
+app.post("/v1/profiles", (req, res) => {
+  const body = req.body as { runId?: unknown; report?: { profiles?: unknown; breaches?: unknown } };
+  if (typeof body?.runId !== "string" || body.runId.length === 0) {
+    return res.status(400).json({ error: "runId is required" });
+  }
+  const profiles = body.report?.profiles;
+  if (profiles === null || typeof profiles !== "object" || Array.isArray(profiles) || !Array.isArray(body.report?.breaches)) {
+    return res.status(400).json({ error: "report must hold a profiles object and a breaches array" });
+  }
+  const labels = Object.keys(profiles);
+  console.log(`[Profiles] run ${body.runId}: ${labels.length} label(s)`);
+  res.json({ drift: [] });
+});
+
+/**
  * GET /v1/stats - Usage statistics
  */
 app.get("/v1/stats", (req, res) => {
@@ -268,6 +286,8 @@ app.listen(PORT, () => {
 ║     POST /v1/query  - Deprecated alias for /v1/recall         ║
 ║     POST /v1/ask    - Ask the brain a question                ║
 ║     POST /v1/learn  - Teach the brain (learn)                 ║
+║     POST /v1/runs   - Run report                              ║
+║     POST /v1/profiles - Data health profile report            ║
 ║     GET  /v1/stats  - Usage statistics                        ║
 ║     GET  /health    - Health check                            ║
 ║     POST /reset     - Reset the brain (testing)               ║

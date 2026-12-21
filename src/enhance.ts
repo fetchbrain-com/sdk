@@ -19,6 +19,7 @@ import {
   setScrapeContext,
   clearScrapeContext,
   clipText,
+  describeDrift,
   usageLimitLabel,
 } from "./client";
 import { createLogger } from "./logger";
@@ -195,14 +196,6 @@ function analyticsLabel(label?: unknown): string {
 
 const pct = (rate: number) => `${Math.round(rate * 100)}%`;
 
-/** One-line, user-facing text for a drift finding. Field names only, never data. */
-function describeDrift(d: DriftItem): string {
-  const detail =
-    d.kind === "type_changed"
-      ? `type ${clipText(d.from, 32)} → ${clipText(d.to, 32)}`
-      : `filled ${pct(Number(d.from))} → ${pct(Number(d.to))}`;
-  return `⚠️ drift [${clipText(d.label, 64)}] ${clipText(d.field, 64)}: ${detail}`;
-}
 
 /** Quota helpers: a client without them (a test double) simply reports no limits. Never throw. */
 function safeBeginRun(client: FetchBrainClient): void {
@@ -218,6 +211,32 @@ function safeEndRun(client: FetchBrainClient): void {
     client.endRun();
   } catch {
     // no run tracking on this client
+  }
+}
+
+/** Profile helpers: a client without them (a test double) simply sends no profiles. Never throw. */
+function safeProfile(client: FetchBrainClient, label: string | undefined, records: Record<string, unknown>[]): void {
+  try {
+    if (records.length > 0) client.profile(label, records);
+  } catch {
+    // no profiles on this client
+  }
+}
+
+async function safeFlushProfiles(client: FetchBrainClient): Promise<void> {
+  try {
+    await client.flushProfiles();
+  } catch {
+    // no profiles on this client
+  }
+}
+
+function safeProfileRun(client: FetchBrainClient, runId: string | undefined): void {
+  try {
+    if (runId === undefined) client.endProfileRun();
+    else client.beginProfileRun(runId);
+  } catch {
+    // no profiles on this client
   }
 }
 
@@ -599,10 +618,32 @@ export class FetchBrain {
   }
 
   /**
-   * "Teach" FetchBrain new data
+   * "Teach" FetchBrain new data. The records also join this process's profile
+   * report (field names and counts only), sent hourly and by flush().
    */
   async learn(request: RawRequest, data: LearnedData): Promise<LearnResponse> {
+    try {
+      const records = (Array.isArray(data) ? data : [data]).filter(
+        (r): r is Record<string, unknown> => r !== null && typeof r === "object" && !Array.isArray(r),
+      );
+      this.client.profile(labelText(request?.label), records);
+    } catch (err) {
+      this.logger.debug(`Profile skipped: ${err}`);
+    }
     return this.client.learn(request, data);
+  }
+
+  /**
+   * Send what is still pending: queued learns and the profile report. Call it
+   * before a script that uses learn() exits. Never throws.
+   */
+  async flush(): Promise<void> {
+    try {
+      await this.client.flushLearnBatch();
+    } catch (err) {
+      this.logger.debug(`Learn flush skipped: ${err}`);
+    }
+    await this.client.flushProfiles();
   }
 
   /**
@@ -627,6 +668,10 @@ export class FetchBrain {
     crawler: T,
     config: FetchBrainConfig,
   ): T & { fetchBrain: EnhancedClient } {
+    // profileOnly: no record leaves the process — no recall, no learning; every handler runs.
+    if (config.profileOnly === true) config = { ...config, recall: false, learning: false };
+    // Records each handler pushed are profiled (field names and counts) unless profiles: false.
+    const profilesOn = config.profiles !== false;
     const client: EnhancedClient = Object.assign(new FetchBrainClient(config), { capture: noopCapture });
     const logger = createLogger(config.debug ? "debug" : "info", true);
     // recall:false (observe): never recall or skip — every page runs and is learned.
@@ -1128,8 +1173,9 @@ export class FetchBrain {
           logger.debug(`Bypassing FetchBrain for [${label || "default"}]${urlSuffix(logUrlFor(buildRawRequest(request as Record<string, unknown>), config.logUrl))}`);
         }
         const b0 = analyticsOn ? performance.now() : 0;
-        if (collector) {
-          // Bypassed labels still count records, fan-out and custom events; learning stays off.
+        if (collector || profilesOn) {
+          // Bypassed labels still count records, fan-out and custom events, and are
+          // profiled; learning stays off.
           const bypassPush = context.pushData;
           if (bypassPush) {
             context.pushData = async (
@@ -1149,7 +1195,7 @@ export class FetchBrain {
               return res;
             };
           }
-          const flushFanOut = wrapFanOut(context, aLabel);
+          const flushFanOut = collector ? wrapFanOut(context, aLabel) : undefined;
           const bypassContext: RequestContext = {
             request: buildRawRequest(request as Record<string, unknown>),
             client,
@@ -1159,16 +1205,18 @@ export class FetchBrain {
             items: [],
             pushed: [],
             inWrapperPush: false,
-            capture: captureFor(context, request as AnalyticsRequest, aLabel),
-            records: (n) => noteRecords(aLabel, n),
+            ...(collector
+              ? { capture: captureFor(context, request as AnalyticsRequest, aLabel), records: (n: number) => noteRecords(aLabel, n) }
+              : {}),
           };
           try {
             await asyncContext.run(bypassContext, async () => {
               await originalHandler.call(crawler, context);
             });
           } finally {
-            flushFanOut();
+            flushFanOut?.();
           }
+          if (profilesOn) safeProfile(client, labelText(label), bypassContext.pushed);
         } else {
           await originalHandler.call(crawler, context);
         }
@@ -1388,7 +1436,10 @@ export class FetchBrain {
         const pushedItems: Record<string, unknown>[] = [];
         // With analytics on, pushes are also counted as records (learning on or off).
         // With dataset capture on, the wrapper is needed so its pushes are not collected twice.
-        if (originalPushData && (config.learning !== false || collector || captureOn || typeof config.isError === "function")) {
+        if (
+          originalPushData &&
+          (config.learning !== false || collector || captureOn || profilesOn || typeof config.isError === "function")
+        ) {
           context.pushData = async (
             data: Record<string, unknown> | Record<string, unknown>[],
             ...rest: unknown[]
@@ -1467,6 +1518,8 @@ export class FetchBrain {
         const split = splitErrors(pushedItems, config, logger);
         if (split.errors.size > 0) mergeErrorCounts(runErrors, split.errors);
         const toLearn = splitErrors(learnItems, config, logger).ok;
+        // This page's records join the run's profiles (the client drops isError records).
+        if (profilesOn) safeProfile(client, labelText(request.label), pushedItems);
 
         // A page we would have learned from that pushed nothing counts as empty;
         // one whose records were all errors counts as failed.
@@ -1624,6 +1677,8 @@ export class FetchBrain {
         };
         const changeBase = safeChangeStats(client);
         const runId = nextRunId();
+        // Profile reports carry this run's id: hourly while it runs, then at its end.
+        if (profilesOn) safeProfileRun(client, runId);
         let analyticsQueue: AnalyticsQueue | undefined;
         // Same buyer hash as on events; undefined when analytics is inert or an input is missing.
         let reportClient: string | undefined;
@@ -1774,7 +1829,14 @@ export class FetchBrain {
             }
             const showChanged = observe || config.changeDetection?.enabled === true || changes.changed > 0;
 
-            if (observe) {
+            if (config.profileOnly === true) {
+              logger.info(
+                `📋 Profile-only run finished: scraped: ${run.scraped}` +
+                  (skipLabels ? `, bypassed: ${run.bypassed}` : "") +
+                  `, duration: ${duration}s` +
+                  usageWarningsSummary(client),
+              );
+            } else if (observe) {
               logger.info(
                 `👀 Observe run finished: learned: ${run.learned}, scraped: ${run.scraped}, changed: ${changes.changed}` +
                   (skipLabels ? `, bypassed: ${run.bypassed}` : "") +
@@ -1871,8 +1933,17 @@ export class FetchBrain {
         const events = crawlerAny.events as
           | { on?: (e: string, fn: () => void) => unknown; off?: (e: string, fn: () => void) => unknown }
           | undefined;
-        const onAborting = () => void finishRun("aborted");
-        const onMigrating = () => void finishRun("migrated");
+        // The profile flush is not part of finishRun (which runs once): pages handled
+        // after an abort-time flush are still sent by the flush at the run's end.
+        const flushProfiles = () => (profilesOn ? safeFlushProfiles(client) : Promise.resolve());
+        const onAborting = () => {
+          void flushProfiles();
+          void finishRun("aborted");
+        };
+        const onMigrating = () => {
+          void flushProfiles();
+          void finishRun("migrated");
+        };
         try {
           events?.on?.("aborting", onAborting);
           events?.on?.("migrating", onMigrating);
@@ -1904,7 +1975,8 @@ export class FetchBrain {
           } catch (captureErr) {
             logger.debug(`captureDatasetPushes: uninstall failed: ${captureErr}`);
           }
-          await finishRun(status);
+          await Promise.all([finishRun(status), flushProfiles()]);
+          if (profilesOn) safeProfileRun(client, undefined);
         }
       };
     }

@@ -26,6 +26,8 @@ import { CircuitBreaker } from "./circuit-breaker";
 import { RequestBatcher, LearnBatcher } from "./batch";
 import { createLogger } from "./logger";
 import { buildNativeContext, getPlatformBuildId, resolveScraperName } from "./native-context";
+import { randomUUID } from "node:crypto";
+import { ProfileAggregator, splitErrors, type ProfileReport } from "./profile";
 
 const DEFAULT_BASE_URL = "https://api.fetchbrain.com";
 // Per-request recall timeout. Measured against the real API (2026-11-22): server
@@ -253,13 +255,39 @@ export function clearScrapeContext(): void {
  */
 /** Upper bound on drift findings kept per process (the API sends few; this guards a bad response). */
 const MAX_DRIFT_ITEMS = 100;
-const DRIFT_KINDS = new Set(["fill_drop", "missing", "type_changed"]);
+const DRIFT_KINDS = new Set(["fill_drop", "missing", "type_changed", "contract"]);
+/** Profile reports: every hour on a long run (and at run end); spec limits for the aggregator. */
+export const PROFILE_FLUSH_INTERVAL_MS = 60 * 60 * 1000;
+const PROFILE_MAX_FIELDS = 100;
+const PROFILE_MAX_DEPTH = 3;
 /** Strip control, bidi-override and zero-width characters (incl. ANSI escapes) and clamp length — drift text is printed to the console. */
 export const clipText = (v: unknown, max = 128): string =>
   String(v)
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, " ")
     .slice(0, max);
+
+const pctText = (rate: number) => `${Math.round(rate * 100)}%`;
+
+/** One-line, user-facing text for a drift finding. Field names only, never data. */
+export function describeDrift(d: DriftItem): string {
+  const detail =
+    d.kind === "type_changed"
+      ? `type ${clipText(d.from, 32)} → ${clipText(d.to, 32)}`
+      : d.kind === "contract"
+        ? `filled ${pctText(Number(d.to))} (min ${pctText(Number(d.from))})`
+        : `filled ${pctText(Number(d.from))} → ${pctText(Number(d.to))}`;
+  const kind = d.kind === "contract" ? "contract" : "drift";
+  return `⚠️ ${kind} [${clipText(d.label, 64)}] ${clipText(d.field, 64)}: ${detail}`;
+}
+
+/** A server drift item, validated and clipped; null when it isn't one. */
+function cleanDrift(item: unknown): DriftItem | null {
+  if (!item || typeof item !== "object") return null;
+  const d = item as DriftItem;
+  if (typeof d.label !== "string" || typeof d.field !== "string" || !DRIFT_KINDS.has(d.kind)) return null;
+  return { ...d, label: clipText(d.label), field: clipText(d.field) };
+}
 
 /** Server-sent refusal codes are logged only in this shape. */
 const SAFE_REFUSAL_CODE = /^[A-Z0-9_]{1,40}$/;
@@ -270,12 +298,12 @@ export class FetchBrainClient {
   private config: Required<
     Omit<
       FetchBrainConfig,
-      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection" | "analytics" | "captureDatasetPushes" | "datasets" | "isError" | "errorKey"
+      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection" | "analytics" | "captureDatasetPushes" | "datasets" | "isError" | "errorKey" | "contracts"
     >
   > &
     Pick<
       FetchBrainConfig,
-      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection" | "analytics" | "captureDatasetPushes" | "datasets" | "isError" | "errorKey"
+      "extractForLearning" | "learnUrlField" | "batch" | "circuitBreaker" | "skipLabels" | "preRecall" | "onRecalled" | "logUrl" | "scraper" | "changeDetection" | "analytics" | "captureDatasetPushes" | "datasets" | "isError" | "errorKey" | "contracts"
     >;
   private circuitBreaker: CircuitBreaker;
   /**
@@ -341,9 +369,23 @@ export class FetchBrainClient {
   private scraperName: string | undefined;
   /** Change counts, accumulated once per learn HTTP batch (never per learn() promise). */
   private changeStats: ChangeStats = { changed: 0, unchanged: 0, firstSeen: 0, drift: [], known: 0 };
+  /** Per-label profiles since the last report (null when `profiles: false`). */
+  private profileAggregator: ProfileAggregator | null;
+  /** The run the profile reports belong to: set by beginProfileRun, else made on first manual use. */
+  private profileRunId: string | undefined;
+  /** Hourly report timer (unref'd): one per run, or one for manual use outside a run. */
+  private profileTimer: ReturnType<typeof setInterval> | undefined;
+  private profileRunActive = false;
+  /** Profile flushes run one after another, never two at once. */
+  private profileFlushChain: Promise<void> = Promise.resolve();
+  /** Once per run: the over-plan notice and each drift finding. */
+  private profileOverPlanWarned = false;
+  private profileDriftSeen = new Set<string>();
 
   constructor(config: FetchBrainConfig) {
     this.logger = createLogger(config.debug ? "debug" : "info", true);
+    // profileOnly: no record leaves the process — no recall, no learning.
+    if (config.profileOnly === true) config = { ...config, recall: false, learning: false };
     this.config = {
       apiKey: config.apiKey,
       baseUrl: config.baseUrl || DEFAULT_BASE_URL,
@@ -367,7 +409,21 @@ export class FetchBrainClient {
       changeDetection: config.changeDetection,
       analytics: config.analytics, // enhance-only; stored so getConfig() round-trips
       reportRuns: config.reportRuns ?? true,
+      isError: config.isError,
+      errorKey: config.errorKey,
+      profiles: config.profiles ?? true,
+      contracts: config.contracts,
+      profileOnly: config.profileOnly ?? false,
     };
+    this.profileAggregator =
+      this.config.profiles === false
+        ? null
+        : new ProfileAggregator({
+            maxFields: PROFILE_MAX_FIELDS,
+            maxDepth: PROFILE_MAX_DEPTH,
+            contracts: config.contracts,
+            logger: this.logger,
+          });
 
     // Scraper name, resolved once: invalid values are dropped (never thrown).
     const scraper = resolveScraperName(config.scraper);
@@ -598,6 +654,7 @@ export class FetchBrainClient {
    * Recall if FetchBrain "knows" a request
    */
   async recall(request: RawRequest, memory?: MemoryDepth): Promise<RecallResult> {
+    if (this.config.profileOnly) return { known: false };
     if (this.recallBlocked()) {
       return this.recallPaused() ? { known: false, fallback: true, refused: true } : { known: false, fallback: true };
     }
@@ -621,6 +678,7 @@ export class FetchBrainClient {
    * failed chunk degrades to fallback results for its own items only.
    */
   async recallBulk(requests: RawRequest[]): Promise<RecallResult[]> {
+    if (this.config.profileOnly) return requests.map(() => ({ known: false }));
     const chunks: RawRequest[][] = [];
     for (let start = 0; start < requests.length; start += MAX_BULK_ITEMS) {
       chunks.push(requests.slice(start, start + MAX_BULK_ITEMS));
@@ -1019,21 +1077,9 @@ export class FetchBrainClient {
     stats.known = (stats.known ?? 0) + num(response.known);
     const drift = Array.isArray(response.drift) ? response.drift : [];
     for (const item of drift) {
-      if (
-        !item ||
-        typeof item !== "object" ||
-        typeof item.label !== "string" ||
-        typeof item.field !== "string" ||
-        !DRIFT_KINDS.has(item.kind)
-      ) {
-        continue;
-      }
+      const clean = cleanDrift(item);
+      if (!clean) continue;
       if (stats.drift.length >= MAX_DRIFT_ITEMS) break;
-      const clean: DriftItem = {
-        ...item,
-        label: clipText(item.label),
-        field: clipText(item.field),
-      };
       const exists = stats.drift.some(
         (d) => d.label === clean.label && d.field === clean.field && d.kind === clean.kind,
       );
@@ -1065,6 +1111,129 @@ export class FetchBrainClient {
       if (isOutage(error)) this.circuitBreaker.recordFailure();
       this.logger.debug("Run report failed:", error);
       return [];
+    }
+  }
+
+  /**
+   * Feed one page's pushed records into this run's profiles (field names and
+   * counts only). `isError` records are left out. Never throws.
+   */
+  profile(label: string | undefined, records: Record<string, unknown>[]): void {
+    const agg = this.profileAggregator;
+    if (!agg || !Array.isArray(records) || records.length === 0) return;
+    try {
+      // isError only filters here: error records are counted by the run report.
+      const { ok } = splitErrors(records, this.config, this.logger);
+      if (ok.length === 0) return;
+      agg.add(label, ok);
+      // Outside a crawler run (manual learn): report hourly from first use.
+      if (!this.profileRunActive) this.startProfileTimer();
+    } catch (err) {
+      this.logger.debug("Profile skipped:", err);
+    }
+  }
+
+  /**
+   * Start a crawler run's profile reports: they carry `runId`, go out every hour
+   * until endProfileRun(), and the over-plan notice warns once again.
+   */
+  beginProfileRun(runId: string): void {
+    this.profileRunId = runId;
+    this.profileRunActive = true;
+    this.profileOverPlanWarned = false;
+    this.profileDriftSeen.clear();
+    this.stopProfileTimer();
+    this.startProfileTimer();
+  }
+
+  /** End of a crawler run: stop the hourly timer (the caller flushes first). */
+  endProfileRun(): void {
+    this.profileRunActive = false;
+    this.profileRunId = undefined;
+    this.stopProfileTimer();
+  }
+
+  private startProfileTimer(): void {
+    if (this.profileTimer || !this.profileAggregator) return;
+    this.profileTimer = setInterval(() => void this.flushProfiles(), PROFILE_FLUSH_INTERVAL_MS);
+    // Never keeps the process alive.
+    this.profileTimer.unref?.();
+  }
+
+  private stopProfileTimer(): void {
+    if (this.profileTimer) clearInterval(this.profileTimer);
+    this.profileTimer = undefined;
+  }
+
+  /**
+   * Send the profiles gathered since the last report, if any. Flushes run one
+   * after another; while the API is unreachable the data is kept for the next
+   * one. Never throws.
+   */
+  flushProfiles(): Promise<void> {
+    const next = this.profileFlushChain.then(() => this.flushProfilesNow());
+    this.profileFlushChain = next.catch(() => {});
+    return this.profileFlushChain;
+  }
+
+  private async flushProfilesNow(): Promise<void> {
+    const agg = this.profileAggregator;
+    if (!agg || agg.isEmpty()) return;
+    if (this.isKeyRejected() || this.circuitBreaker.isOpen()) return; // kept for the next flush
+    let report: ProfileReport;
+    try {
+      report = agg.drain();
+    } catch (err) {
+      this.logger.debug("Profile report skipped:", err);
+      return;
+    }
+    const platformBuildId = getPlatformBuildId();
+    const build = this.config.refreshOnRebuild && platformBuildId ? platformBuildId : undefined;
+    const runId = (this.profileRunId ??= randomUUID());
+    const result = await this.reportProfiles({ runId, ...(build ? { build } : {}), report });
+    try {
+      if (result.overPlan && !this.profileOverPlanWarned) {
+        this.profileOverPlanWarned = true;
+        this.logger.warn(
+          "Data health report not stored: this account has more active scrapers than its plan includes. The crawl continues; upgrade the plan to monitor this scraper.",
+        );
+      }
+      for (const item of result.drift) {
+        const key = `${item.label}\u0000${item.field}\u0000${item.kind}`;
+        if (this.profileDriftSeen.has(key) || this.profileDriftSeen.size >= MAX_DRIFT_ITEMS) continue;
+        this.profileDriftSeen.add(key);
+        this.logger.warn(describeDrift(item));
+      }
+    } catch (err) {
+      this.logger.debug("Profile report reply skipped:", err);
+    }
+  }
+
+  /**
+   * POST one profile report (field names and counts only). Never throws: on
+   * failure or timeout it returns no drift.
+   */
+  async reportProfiles(body: { runId: string; build?: string; report: ProfileReport }): Promise<{ drift: DriftItem[]; overPlan?: boolean }> {
+    if (this.isKeyRejected() || this.circuitBreaker.isOpen()) return { drift: [] };
+    try {
+      const response = await this.makeRequest<{ drift?: unknown; overPlan?: unknown }>(
+        "/v1/profiles",
+        { method: "POST", body: JSON.stringify(body) },
+        REPORT_RUN_TIMEOUT,
+      );
+      this.circuitBreaker.recordSuccess();
+      const drift: DriftItem[] = [];
+      for (const item of Array.isArray(response?.drift) ? response.drift : []) {
+        const clean = cleanDrift(item);
+        if (clean) drift.push(clean);
+        if (drift.length >= MAX_DRIFT_ITEMS) break;
+      }
+      return { drift, ...(response?.overPlan === true ? { overPlan: true } : {}) };
+    } catch (error) {
+      if (isOutage(error)) this.circuitBreaker.recordFailure();
+      else this.noteRefusal(error);
+      this.logger.debug("Profile report failed:", error);
+      return { drift: [] };
     }
   }
 

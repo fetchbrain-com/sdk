@@ -34,7 +34,7 @@ export {
 } from "./enhance";
 export type { FetchBrainContext, CaptureFn, EnhancedClient } from "./enhance";
 export { FetchBrainClient } from "./client";
-export type { Contracts, ContractBreach, LabelProfile, FieldStat } from "./profile";
+export type { Contracts, ContractBreach, LabelProfile, FieldStat, ProfileReport } from "./profile";
 
 // Supporting modules
 export { CircuitBreaker } from "./circuit-breaker";

@@ -5,6 +5,7 @@
  */
 
 import type { CustomStats, LabelStats, PatternStats } from "./analytics/collector";
+import type { Contracts } from "./profile";
 
 /** How far back the brain recalls: fresh=1h, recent=24h, standard=7d, deep=30d */
 export type MemoryDepth = "fresh" | "recent" | "standard" | "deep";
@@ -17,11 +18,14 @@ export interface ChangeDetectionConfig {
   ignoreFields?: string[];
 }
 
-/** A scraper-drift finding: a field whose fill rate or type shifted. */
+/**
+ * A scraper-drift finding: a field whose fill rate or type shifted, or (`contract`)
+ * a field below its contract's fill (`from` = the minimum, `to` = the fill seen).
+ */
 export interface DriftItem {
   label: string;
   field: string;
-  kind: "fill_drop" | "missing" | "type_changed";
+  kind: "fill_drop" | "missing" | "type_changed" | "contract";
   /** Fill rate 0..1 (or a type name for type_changed). */
   from: number | string;
   to: number | string;
@@ -184,6 +188,27 @@ export interface FetchBrainConfig {
    * (default: none — only the crawler's default dataset).
    */
   datasets?: string[];
+
+  /**
+   * Send a per-label profile of the records your handlers push (field names, fill
+   * counts and types, never values) to FetchBrain at run end, every hour on long runs,
+   * and on an abort or migration (default: true). Drives Data health: drift and contracts.
+   */
+  profiles?: boolean;
+
+  /**
+   * Fields each label must fill, checked on every profile report: `required` fields
+   * must be filled in every record, `minFill` sets a minimum fill rate (0..1) per field.
+   * Paths as in profiles (`a.b`, `items[].price`). Judged once a label has 20 records.
+   */
+  contracts?: Contracts;
+
+  /**
+   * Monitor data health without sending any record (default: false): no recall, no
+   * learning, every handler runs; only profiles, contracts and run reports are sent.
+   * Overrides `recall` and `learning`.
+   */
+  profileOnly?: boolean;
 
   /**
    * Recall requests in bulk as they are enqueued (default: true).

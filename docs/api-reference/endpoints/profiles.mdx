@@ -1,0 +1,64 @@
+---
+title: Profiles Endpoint
+description: "Send a run's Data health profile: field names and counts, never values"
+---
+
+## Endpoint
+
+```http
+POST https://api.fetchbrain.com/v1/profiles
+```
+
+The SDK sends this for you at the end of each run, every hour on long runs, and
+when Crawlee announces an abort or a migration (turn it off with
+`profiles: false`). Each report covers the records pushed since the previous one;
+FetchBrain merges every report into the scraper's daily profile and judges drift
+on that.
+
+## Request
+
+```json
+{
+  "runId": "d7f1c3a2-5b7e-4f0e-9b1a-2c4d6e8f0a1b",
+  "report": {
+    "profiles": {
+      "DETAIL": {
+        "total": 250,
+        "fields": {
+          "title": { "filled": 250, "type": "string" },
+          "price": { "filled": 200, "type": "number" },
+          "images[]": { "filled": 240, "type": "array" },
+          "images[].url": { "filled": 240, "type": "string" }
+        }
+      }
+    },
+    "breaches": [
+      { "label": "DETAIL", "field": "price", "kind": "below_min_fill", "fill": 0.8, "min": 0.95 }
+    ]
+  }
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `runId` | string | The run's id (the same as its run report) |
+| `build` | string | Build id, only with `refreshOnRebuild` |
+| `report.profiles` | object | Per label: `total` records and, per field path, `filled` count and majority `type` (`string`, `number`, `boolean`, `object`, `array` or `null`). Unlabeled records are keyed `_nolabel:<shape>` |
+| `report.breaches` | array | Contract breaches: `label`, `field`, `kind` (`required_missing` or `below_min_fill`), `fill` and `min` (0..1) |
+
+No record values are ever sent.
+
+## Response
+
+```json
+{
+  "drift": [
+    { "label": "DETAIL", "field": "price", "kind": "contract", "from": 0.95, "to": 0.8 }
+  ]
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `drift` | array | Findings for this scraper: `fill_drop`, `missing`, `type_changed`, or `contract` (`from` = the minimum, `to` = the fill seen) |
+| `overPlan` | boolean | `true` when the account has more active scrapers than its plan includes; the report was not stored |

@@ -263,6 +263,11 @@ interface FetchBrainConfig {
   };
   changeDetection?: { enabled?: boolean; ignoreFields?: string[] }; // Relearn known alwaysRun pages and report changes (default: off)
   reportRuns?: boolean; // Send the end-of-run report: run id, timestamps, counts per label (default: true)
+  profiles?: boolean; // Send Data health profiles: field names and counts, never values (default: true)
+  contracts?: Record<string, { required?: string[]; minFill?: Record<string, number> }>; // Fields each label must fill (default: none)
+  profileOnly?: boolean; // Monitor data health without sending records: no recall, no learning (default: false)
+  isError?: (record: Record<string, unknown>) => boolean; // Error records: never learned or profiled, counted per errorKey
+  errorKey?: (record: Record<string, unknown>) => string; // Report key for an error record (default: "error")
   learnUrlField?: string; // Accepted but not currently applied
   debug?: boolean; // Enable debug logging (default: false)
   logUrl?: (request: LogUrlRequest) => string | undefined; // How a request appears in SDK log lines (default: its URL)
@@ -650,6 +655,46 @@ A page whose records all match counts as failed in the run report. Keys are cut 
 characters, and a run keeps up to 49 distinct keys, the rest counted as `"other"`. Your dataset
 is never changed. If `isError` throws, the record is treated as not an error.
 
+## Data health
+
+Every run, the SDK profiles the records your handlers push: per request label, how
+many records there were, and for each field (nested paths to depth 3, arrays as
+`items[]`) how many records filled it and its type. **Field names and counts, never
+values.** Error records (`isError`) are left out. The profile goes to FetchBrain at
+the end of the run, every hour on long runs, and when Crawlee announces an abort or a
+migration; FetchBrain merges it into the scraper's daily profile and warns you about
+[drift](#change-detection--drift). Turn it off with `profiles: false`.
+
+**Contracts** say which fields a label must fill. They are checked on every profile
+report once a label has 20 records; a breach is reported with the profile, alerts like
+drift, and prints `⚠️ contract [DETAIL] price: filled 80% (min 95%)` at the end of the run:
+
+```typescript
+FetchBrain.enhance(crawler, {
+  apiKey: process.env.FETCHBRAIN_API_KEY,
+  contracts: {
+    DETAIL: {
+      required: ["title", "url"], // filled in every record
+      minFill: { price: 0.95, "images[]": 0.8 }, // filled in at least this share of records
+    },
+  },
+});
+```
+
+**`profileOnly: true`** monitors data health without any record leaving your
+infrastructure: no recall, no learning, every handler runs; only profiles, contract
+breaches and the [run report](#run-report) are sent. Such a scraper has no learned or
+changed counts, no Changes, and nothing to Ask about, since those need records.
+
+```typescript
+FetchBrain.enhance(crawler, { apiKey: process.env.FETCHBRAIN_API_KEY, profileOnly: true });
+```
+
+Unlabeled records are profiled per record shape. A label keeps up to 100 fields
+(contract fields first); a run profiles up to 50 labels. If the account has more active
+scrapers than its plan includes, the profile is not stored; the SDK says so once per run
+and the crawl carries on.
+
 ## No Crawlee? No problem
 
 ```typescript
@@ -667,9 +712,15 @@ if (result.known) {
 } else {
   // Fetch and teach
   const data = await scrapeYourWay("https://example.com/product/123");
-  await brain.learn({ url: "https://example.com/product/123" }, data); // free
+  await brain.learn({ url: "https://example.com/product/123", label: "DETAIL" }, data); // free
 }
+
+// Before the script exits: send queued learns and the Data health profile.
+await brain.flush();
 ```
+
+Records passed to `learn()` are also [profiled](#data-health); the profile is sent
+every hour while the process runs and by `flush()`.
 
 ## It will never break your crawl
 
@@ -834,7 +885,7 @@ You can browse what changed in the FetchBrain dashboard, or fetch it from
 
 ## What leaves your process
 
-Every API call (recall, learn, ask, stats, run report) sends these headers:
+Every API call (recall, learn, ask, stats, run report, profile report) sends these headers:
 
 | Header | Value |
 | --- | --- |
@@ -874,12 +925,24 @@ length filters `X-FB-Context` uses.
 Other headers (for example
 `Proxy-Authorization` or `X-API-Key`), `userData` values and POST bodies are
 forwarded as-is — keep secrets out of them on requests FetchBrain handles,
-or route those requests through `skipLabels`, which sends nothing for them.
+or route those requests through `skipLabels`, which sends no request data for them
+(their records are still profiled: field names and counts only).
 
 `ask()` sends your question and options. At the end of a run the SDK also sends a small
 [run report](#run-report): run id, how the run ended, start/end timestamps, scraped/learned/recalled
 counts, requests skipped, late recalls and bypassed counts, per-label page counts, and a build id only with `refreshOnRebuild`
 (`reportRuns: false` turns it off).
+
+The [Data health](#data-health) profile (`POST /v1/profiles`, at run end, hourly on long
+runs, and on abort or migration) carries the run id, the build id only with
+`refreshOnRebuild`, and per label: the label, the record count, and for each field its
+name (path), how many records filled it and its type, plus any contract breaches
+(label, field, fill rate, minimum). **Field names and counts, never values.** Field
+names can themselves be data when a record is a map keyed by ids or names (for example
+`{ "sku-123": … }`): a nested object with more than 30 keys is not descended into, so
+such maps contribute no field names, but a smaller nested map's keys, and a record's own
+top-level keys (at most 100 per label), are sent as field names.
+`profiles: false` turns it off.
 
 ## Testing
 

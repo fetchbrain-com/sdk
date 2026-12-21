@@ -17,8 +17,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request handler are never learned, and what lands in your dataset never changes. Crawlee 3 / apify 3 only.
 - `datasets`: named datasets (matched by name or id at push time) whose pushes are also learned with
   `captureDatasetPushes`.
+- Data health profile reports: per label, the record count and per field (nested paths to depth 3, arrays as
+  `items[]`) how many records filled it and its type — field names and counts, never values — sent to
+  `POST /v1/profiles` at run end, every hour on long runs, and on Crawlee's `aborting` / `migrating` events.
+  `isError` records are left out. Drift and contract findings in the reply are logged once per run. `profiles: false`
+  turns it off.
+- `contracts`: fields each label must fill (`required`, `minFill`), checked on every profile report once a label has
+  20 records; breaches are sent with the profile and logged as `⚠️ contract [label] field: filled X% (min Y%)`.
+- `profileOnly` (default off): monitor data health without sending any record — no recall, no learning, every
+  handler runs; only profiles, contract breaches and run reports are sent.
+- `FetchBrain.flush()`: sends queued learns and the profile report; call it before a script that uses `learn()` exits.
 
 ### Changed
+- Profiles (field fill rates and types) are now built by the SDK and sent once per run (and hourly on long runs),
+  instead of being computed from learned records. Pages with `learning: false`, `alwaysRun` pages re-scraped while
+  known, and `skipLabels` pages are profiled too.
 - `FetchBrain.learn(request, data)` replaces `learn({ url, data })`: the first argument is the request
   (`url`, optional `method`, `uniqueKey`, `userData`, …), so non-GET requests and explicit `uniqueKey`s get their own memory.
 - Requests added with `context.addRequests()` and (async) iterables passed to `crawler.addRequests()` /

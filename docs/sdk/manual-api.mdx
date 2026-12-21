@@ -84,6 +84,22 @@ await brain.learn({ url: "https://example.com/list", uniqueKey: "p1", label: "li
 ]);
 ```
 
+The records are also added to this process's Data health profile (field names
+and fill counts, never values; `isError` records left out), keyed by `label`.
+The profile is sent every hour while the process runs, and by `flush()`.
+
+### `flush()`
+
+Send what is still pending: queued learns and the Data health profile. Call it
+before a script that uses `learn()` exits; it never throws.
+
+```typescript
+await brain.flush();
+```
+
+With `profileOnly: true`, `recall()` always answers unknown and `learn()` sends
+nothing; the records are only profiled.
+
 ### `stats()`
 
 Get your usage statistics.
@@ -147,10 +163,13 @@ async function main() {
       const data = parseProduct(html);
 
       // Teach the brain
-      await brain.learn({ url, data });
+      await brain.learn({ url, label: "product" }, data);
       console.log(`✓ Taught the brain about ${url}`);
     }
   }
+
+  // Send queued learns and the Data health profile
+  await brain.flush();
 
   // Check stats
   const stats = await brain.stats();
