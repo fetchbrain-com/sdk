@@ -247,6 +247,8 @@ interface FetchBrainConfig {
   learning?: boolean; // Teach the brain from scraped data (default: true)
   alwaysRun?: boolean | string | string[]; // Handlers that still run when a request is known (default: false)
   skipLabels?: string[]; // Labels that bypass FetchBrain entirely (default: none)
+  captureDatasetPushes?: boolean; // Learn records pushed by any path, e.g. static Dataset.pushData (default: false)
+  datasets?: string[]; // Named datasets also learned with captureDatasetPushes (default: none)
   preRecall?: boolean; // Recall requests in bulk as they're enqueued (default: true)
   onRecalled?: (event: RecalledEvent) => void | Promise<void>; // Per-record hook when recalled data is delivered
   extractForLearning?: (data: unknown) => Record<string, unknown>; // Transform each record before it is learned
@@ -261,6 +263,11 @@ interface FetchBrainConfig {
   };
   changeDetection?: { enabled?: boolean; ignoreFields?: string[] }; // Relearn known alwaysRun pages and report changes (default: off)
   reportRuns?: boolean; // Send the end-of-run report: run id, timestamps, counts per label (default: true)
+  profiles?: boolean; // Data health profiles, field names and counts only. Default: pages that are learned; true: every page incl. skipLabels and learning:false; false: none
+  contracts?: Record<string, { required?: string[]; minFill?: Record<string, number> }>; // Fields each label must fill (default: none)
+  profileOnly?: boolean; // Monitor data health without sending records: no recall, no learning (default: false)
+  isError?: (record: Record<string, unknown>) => boolean; // Error records: never learned or profiled, counted per errorKey
+  errorKey?: (record: Record<string, unknown>) => string; // Report key for an error record (default: "error")
   learnUrlField?: string; // Accepted but not currently applied
   debug?: boolean; // Enable debug logging (default: false)
   logUrl?: (request: LogUrlRequest) => string | undefined; // How a request appears in SDK log lines (default: its URL)
@@ -310,23 +317,25 @@ everywhere else.
 
 Things to know:
 
-- **Scope** — pre-recall applies to arrays passed to `crawler.addRequests()`
-  or `crawler.run(requests)`. Crawlee's context-level `enqueueLinks()` and
-  context `addRequests()` reach the queue by other paths and are not
-  pre-recalled (they still get handler-time recall, but the fetch has
-  already happened). Inside a handler, enqueue follow-ups through the
-  crawler to keep the benefit:
+- **Scope** — pre-recall applies to arrays and (async) iterables passed to
+  `crawler.addRequests()`, `crawler.run(requests)` and the context
+  `addRequests()`. Crawlee's `enqueueLinks()` reaches the queue by another
+  path and is not pre-recalled (it still gets handler-time recall, but the
+  fetch has already happened). Inside a handler, enqueue follow-ups with
+  `addRequests` to keep the benefit:
 
   ```typescript
-  requestHandler: async ({ $, request, crawler }) => {
+  requestHandler: async ({ $, request, addRequests }) => {
     const urls = $("a.product")
       .map((_, a) => new URL($(a).attr("href") ?? "", request.url).href)
       .get();
-    await crawler.addRequests(urls.map((url) => ({ url, label: "product" })));
+    await addRequests(urls.map((url) => ({ url, label: "product" })));
   },
   ```
 - **Metering** — known recalls are counted at enqueue time, so a known
-  duplicate that the queue later drops still counts.
+  request that Crawlee later drops (a queue duplicate, `maxRequestsPerCrawl`)
+  may still count as a recall. Requests added with `context.addRequests()`
+  beyond `maxCrawlDepth` are not recalled.
 - **Snapshot semantics** — the recall result is as of enqueue time. Anything
   learned between enqueue and execution isn't picked up; the request is
   simply scraped and re-learned.
@@ -550,12 +559,13 @@ unreachable.
 
 ## Learning with `Dataset.pushData`
 
-> **Important:** the brain learns only from `context.pushData()` or the
-> SDK's `pushData()` wrapper below. Data written with `Dataset.pushData()`
-> directly is not learned, so those requests stay unknown on future runs.
+> **Important:** by default the brain learns only from `context.pushData()` or
+> the SDK's `pushData()` wrapper below. Data written with `Dataset.pushData()`
+> directly is not learned, so those requests stay unknown on future runs — unless
+> you turn on [`captureDatasetPushes`](#capture-any-push-capturedatasetpushes).
 
 If you write with `Dataset.pushData()` instead of `context.pushData()`, use
-the wrapper so the brain learns from it:
+the wrapper (or `captureDatasetPushes`) so the brain learns from it:
 
 ```typescript
 import { FetchBrain, pushData } from "@fetchbrain.com/sdk";
@@ -580,6 +590,128 @@ const crawler = FetchBrain.enhance(
 );
 ```
 
+### Capture any push (`captureDatasetPushes`)
+
+Large scrapers often write with `Dataset.pushData`, `Actor.pushData` or
+`crawler.pushData` everywhere. Instead of changing every call, turn on
+`captureDatasetPushes` and the brain learns whatever a request handler writes
+to the crawler's dataset, by any path:
+
+```typescript
+const crawler = FetchBrain.enhance(new CheerioCrawler({ requestHandler }), {
+  apiKey: process.env.FETCHBRAIN_API_KEY,
+  captureDatasetPushes: true,
+  datasets: ["products"], // optional: named datasets that are learned too
+});
+```
+
+Learned (inside a request handler, while `crawler.run()` is running):
+
+- `context.pushData()`, the static `Dataset.pushData()`, `Actor.pushData()`
+  (apify 3), `crawler.pushData()` and
+  `(await Dataset.open()).pushData()` — all write to the crawler's default
+  dataset. Each record is learned once, however it was pushed.
+- Named datasets listed in `datasets` (matched by name or id when you push), e.g.
+  `(await Dataset.open("products")).pushData()` or `context.pushData(data, "products")`.
+
+Not learned (still written to your dataset as usual):
+
+- Named datasets not listed in `datasets`. Without `captureDatasetPushes`,
+  `context.pushData(data, "name")` to a named dataset is never learned either.
+- Pushes from `failedRequestHandler` or `errorHandler` (a failed request is never
+  learned), and pushes outside a request handler, such as after `run()` ends.
+- Recalled data you pushed with `context.brain.use()`.
+- Pushes from another crawler that did not turn the option on.
+- Default-dataset pushes made through a different storage configuration than the
+  crawler's (for example a crawler built with its own `Configuration` while you
+  call the static `Dataset.pushData`, which uses the global one): the default
+  dataset is matched by identity or id, and the two are different datasets.
+  Listed `datasets` are matched by name or id, so they are learned whichever
+  configuration opened them.
+
+The same rules as `context.pushData` apply: a page's records are learned together
+once its handler succeeds. The option never changes what is written to your
+dataset, and a FetchBrain error never fails a push. It works by wrapping
+Crawlee's `Dataset.prototype.pushData` while `crawler.run()` is running (removed
+when the last enhanced run ends). Supported on Crawlee 3 and apify 3; Crawlee 4
+is not supported yet. If two copies of `crawlee` are installed, the SDK warns
+once at run start: deduplicate them (`npm ls crawlee`).
+
+### Keep error records out (`isError`)
+
+Scrapers often push error rows (a 404 marker, a "not found" record) into the dataset.
+Tell FetchBrain which records those are and they are never learned; the run report
+counts them per key instead:
+
+```typescript
+FetchBrain.enhance(crawler, {
+  apiKey: process.env.FETCHBRAIN_API_KEY,
+  isError: (record) => record.status === "error",
+  errorKey: (record) => String(record.reason), // default: "error"
+});
+```
+
+A page whose records all match counts as failed in the run report. Keys are cut to 64
+characters, and a run keeps up to 49 distinct keys, the rest counted as `"other"`. Your dataset
+is never changed. If `isError` throws, the record is treated as not an error.
+`errorKey` values are sent to FetchBrain in the run report, so return a category (`"not_found"`,
+`"captcha"`), never a sensitive record value such as an email, a name or an id.
+
+## Data health
+
+Every run, the SDK profiles the records your handlers push on pages it learns from (and on known pages
+re-scraped with `alwaysRun`): per request label, how
+many records there were, and for each field (nested paths to depth 3, arrays as
+`items[]`) how many records filled it and its type. **Field names and counts, never
+values.** Error records (`isError`) are left out. The profile goes to FetchBrain at
+the end of the run, every hour on long runs, and when Crawlee announces an abort or a
+migration; FetchBrain merges it into the scraper's daily profile and warns you about
+[drift](#change-detection--drift). Turn it off with `profiles: false`.
+
+By default only pages whose records are already sent to FetchBrain are profiled: with
+`learning: false`, or for labels in `skipLabels`, nothing is profiled. Set
+`profiles: true` to profile those pages too (field names and counts only; skipLabels
+pages still get no recall and no learning). `profileOnly` profiles every page it handles,
+except `skipLabels` pages unless `profiles: true` is set.
+
+**Contracts** say which fields a label must fill. They are checked on every profile
+report once a label has 20 records; a breach is reported with the profile, alerts like
+drift. When FetchBrain's reply to a profile report includes a contract finding, the SDK
+prints it at that flush (at run end, or the hourly or abort-time report), such as
+`⚠️ contract [DETAIL] price: filled 80% (min 95%)`:
+
+```typescript
+FetchBrain.enhance(crawler, {
+  apiKey: process.env.FETCHBRAIN_API_KEY,
+  contracts: {
+    DETAIL: {
+      required: ["title", "url"], // filled in every record
+      minFill: { price: 0.95, "images[]": 0.8 }, // filled in at least this share of records
+    },
+  },
+});
+```
+
+**`profileOnly: true`** monitors data health without any record leaving your
+infrastructure: no recall, no learning, every handler runs; only profiles, contract
+breaches and the [run report](#run-report) are sent. Such a scraper has no learned or
+changed counts, no Changes, and nothing to Ask about, since those need records.
+
+```typescript
+FetchBrain.enhance(crawler, { apiKey: process.env.FETCHBRAIN_API_KEY, profileOnly: true });
+```
+
+Unlabeled records are profiled per record shape. A label keeps up to 100 fields
+(contract fields first); a run profiles up to 50 labels. If the account has more active
+scrapers than its plan includes, the profile is not stored; the SDK says so once per run
+and the crawl carries on.
+
+FetchBrain's limits on profile reports: 20 new labels per scraper per day (each build
+counts its labels separately), 60 reports an hour per scraper, and an hourly cap per
+account that scales with the plan. Over a limit the report is accepted but not stored,
+and the crawl carries on; drift compares fill rates, so a dropped report only thins the
+day's sample.
+
 ## No Crawlee? No problem
 
 ```typescript
@@ -597,9 +729,15 @@ if (result.known) {
 } else {
   // Fetch and teach
   const data = await scrapeYourWay("https://example.com/product/123");
-  await brain.learn({ url: "https://example.com/product/123", data }); // free
+  await brain.learn({ url: "https://example.com/product/123", label: "DETAIL" }, data); // free
 }
+
+// Before the script exits: send queued learns and the Data health profile.
+await brain.flush();
 ```
+
+Records passed to `learn()` are also [profiled](#data-health); the profile is sent
+every hour while the process runs and by `flush()`.
 
 ## It will never break your crawl
 
@@ -668,7 +806,9 @@ scraper quietly stops extracting something.
 - **Drift**: a field that used to be filled on most pages of a label and now
   isn't (for example `price` going from 95% filled to 0%), a field that went
   missing, or a field whose type changed. Each finding prints a warning at the
-  end of the run, such as `drift [DETAIL] price: filled 95% → 0%`. The same warning (label, field and kind) is shown once per process even if it recurs in a later `run()`; the email and dashboard still reflect it.
+  profile flush that reports it (run end, hourly on long runs, abort or migration), such as
+  `drift [DETAIL] price: filled 95% → 0%`. The same warning (label, field and kind) is shown
+  once per run; the email and dashboard still reflect it.
 - **Unhealthy runs**: a large share of a label's pages pushed no data or
   failed, such as `40% of DETAIL pages pushed no data`.
 
@@ -737,7 +877,7 @@ report. Stopping a crawl from your code, or reaching a limit such as
 
 Requests skipped is what saves you requests. Late recalls are pages that came
 from the queue without a [pre-recall](#recall-at-enqueue-time-prerecall):
-links from `enqueueLinks()` or the context `addRequests()`, and every known page
+links from `enqueueLinks()`, and every known page
 on a `retryOnBlocked` crawler, plus non-GET requests without an explicit
 `uniqueKey` (pre-recall can't identify them at enqueue time; set one to let it).
 Known requests you marked `skipNavigation` yourself count only as `recalled`,
@@ -745,13 +885,14 @@ never as late recalls: they were never fetched.
 When a run has late recalls, the summary line is followed by a tip such as:
 
 ```
-3 pages were recalled after they were fetched; enqueue them with context.crawler.addRequests([...]) to skip the fetch (non-GET requests also need an explicit uniqueKey).
+3 pages were recalled after they were fetched; enqueue them with context.addRequests([...]) to skip the fetch (non-GET requests also need an explicit uniqueKey).
 ```
 
 The tip is not shown on `retryOnBlocked` crawlers (their blocked-check needs
 the fetch, so those pages can't skip it) or when `preRecall` is `false`. A page counts as "pushed no data" when your handler pushed nothing
 through `context.pushData` or the SDK's `pushData` export (pages written
-straight to Crawlee's static `Dataset.pushData` are counted that way too), and
+straight to Crawlee's static `Dataset.pushData` are counted that way too, unless
+`captureDatasetPushes` is on), and
 retries count once per attempt. The report is sent with the same standard
 headers as every other call (see [What leaves your process](#what-leaves-your-process)). It is what powers the unhealthy-run warnings above. It is on by
 default; set `reportRuns: false` to
@@ -763,7 +904,7 @@ You can browse what changed in the FetchBrain dashboard, or fetch it from
 
 ## What leaves your process
 
-Every API call (recall, learn, ask, stats, run report) sends these headers:
+Every API call (recall, learn, ask, stats, run report, profile report) sends these headers:
 
 | Header | Value |
 | --- | --- |
@@ -791,7 +932,9 @@ Recall and learn also send the request itself: the full URL (including
 query string), method, `uniqueKey`, label, string POST body, your
 `userData` (minus the SDK's own keys), and the request headers **except**
 `Authorization`, `Cookie` and `Set-Cookie`. Recall also sends your `memory`
-depth; learn also sends the record you pushed (after `extractForLearning`).
+depth; learn also sends the record you pushed (after `extractForLearning`) —
+with `captureDatasetPushes` on, that includes records pushed with the static
+`Dataset.pushData`, `Actor.pushData`, `crawler.pushData` and listed named datasets.
 
 With `refreshOnRebuild`, recall, learn, the run report and `ask()` also send a build ID: the
 value of the first environment variable whose name ends in `BUILD_ID`. This
@@ -805,8 +948,27 @@ or route those requests through `skipLabels`, which sends nothing for them.
 
 `ask()` sends your question and options. At the end of a run the SDK also sends a small
 [run report](#run-report): run id, how the run ended, start/end timestamps, scraped/learned/recalled
-counts, requests skipped, late recalls and bypassed counts, per-label page counts, and a build id only with `refreshOnRebuild`
+counts, requests skipped, late recalls and bypassed counts, per-label page counts, with `isError` the count of error
+records per `errorKey` (keys cut to 64 characters, at most 50), and a build id only with `refreshOnRebuild`
 (`reportRuns: false` turns it off).
+
+The [Data health](#data-health) profile (`POST /v1/profiles`, at run end, hourly on long
+runs, and on abort or migration) carries the run id, the build id only with
+`refreshOnRebuild`, and per label: the label, the record count, and for each field its
+name (path), how many records filled it and its type, plus any contract breaches
+(label, field, fill rate, minimum). **Field names and counts, never values.** Field
+names can themselves be data when a record is a map keyed by ids, URLs or emails (for
+example `{ "sku-1234567": … }`). At every depth, a key is sent as a field name only if it
+is 1-64 characters of letters, digits, `_ $ @ . -` and does not look like a URL, an email,
+a UUID or an id (6 or more digits in a row); any other key is sent as the placeholder
+`<key>`. A nested object with more than 30 keys is not descended into. Keys that pass
+this check (for example a short product code) are still sent as field names.
+`profiles: false` turns it off.
+
+A profile report that could not be delivered (outage, timeout) is kept and sent again with
+the next one. A report the server stored but whose reply never reached the SDK may be
+counted twice. Data left undelivered after a failed run-end report goes out only if the
+same process runs again (under that later run's id); otherwise it is lost.
 
 ## Testing
 

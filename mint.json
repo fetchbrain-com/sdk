@@ -76,7 +76,9 @@
         "docs/api-reference/endpoints/recall",
         "docs/api-reference/endpoints/ask",
         "docs/api-reference/endpoints/learn",
-        "docs/api-reference/endpoints/stats"
+        "docs/api-reference/endpoints/stats",
+        "docs/api-reference/endpoints/profiles",
+        "docs/api-reference/endpoints/webhooks"
       ]
     }
   ],

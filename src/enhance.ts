@@ -6,7 +6,9 @@ import type {
   RunReport,
   RunStatus,
   LearnedData,
+  LearnResponse,
   Logger,
+  MemoryDepth,
   RawRequest,
   RecallResult,
   QuotaCap,
@@ -17,9 +19,12 @@ import {
   setScrapeContext,
   clearScrapeContext,
   clipText,
+  describeDrift,
   usageLimitLabel,
 } from "./client";
 import { createLogger } from "./logger";
+import { splitErrors, mergeErrorCounts } from "./profile";
+import { installDatasetCapture, setCaptureDebug } from "./capture";
 import { getPlatformBuildId } from "./native-context";
 import type { AnalyticsQueue, Collector } from "./analytics/collector";
 
@@ -109,9 +114,10 @@ function headerBytes(response: unknown): number | undefined {
 
 /**
  * Async context for tracking current request
- * This allows Dataset.pushData interception even when called statically
+ * `context.pushData` and the `pushData()` export are learned; other dataset
+ * pushes only with `captureDatasetPushes` (see capture.ts, which reads this context).
  */
-interface RequestContext {
+export interface RequestContext {
   request: RawRequest;
   client: FetchBrainClient;
   learning: boolean;
@@ -120,6 +126,19 @@ interface RequestContext {
   relearn: boolean;
   /** Items this request pushed; learned together once the handler succeeds. */
   items: Record<string, unknown>[];
+  /**
+   * Every record the handler pushed (context.pushData, the pushData() export and
+   * captured dataset pushes), learned or not; recalled data is never included.
+   */
+  pushed: Record<string, unknown>[];
+  /**
+   * True only in the derived context an SDK push wrapper runs its push in, so the
+   * dataset capture patch skips a push the wrapper already collected. Scoped by
+   * AsyncLocalStorage, so a concurrent push from the same handler is unaffected.
+   */
+  inWrapperPush: boolean;
+  /** Set once `context.brain.use()` pushed recalled data: later pushes are not collected. */
+  servedFromMemory?: boolean;
   /** Analytics (set only while analytics is on): custom events and record counts for this request. */
   capture?: CaptureFn;
   records?: (count: number) => void;
@@ -177,15 +196,6 @@ function analyticsLabel(label?: unknown): string {
 
 const pct = (rate: number) => `${Math.round(rate * 100)}%`;
 
-/** One-line, user-facing text for a drift finding. Field names only, never data. */
-function describeDrift(d: DriftItem): string {
-  const detail =
-    d.kind === "type_changed"
-      ? `type ${clipText(d.from, 32)} → ${clipText(d.to, 32)}`
-      : `filled ${pct(Number(d.from))} → ${pct(Number(d.to))}`;
-  return `⚠️ drift [${clipText(d.label, 64)}] ${clipText(d.field, 64)}: ${detail}`;
-}
-
 /** Quota helpers: a client without them (a test double) simply reports no limits. Never throw. */
 function safeBeginRun(client: FetchBrainClient): void {
   try {
@@ -200,6 +210,32 @@ function safeEndRun(client: FetchBrainClient): void {
     client.endRun();
   } catch {
     // no run tracking on this client
+  }
+}
+
+/** Profile helpers: a client without them (a test double) simply sends no profiles. Never throw. */
+function safeProfile(client: FetchBrainClient, label: string | undefined, records: Record<string, unknown>[]): void {
+  try {
+    if (records.length > 0) client.profile(label, records);
+  } catch {
+    // no profiles on this client
+  }
+}
+
+async function safeFlushProfiles(client: FetchBrainClient): Promise<void> {
+  try {
+    await client.flushProfiles();
+  } catch {
+    // no profiles on this client
+  }
+}
+
+function safeProfileRun(client: FetchBrainClient, runId: string | undefined): void {
+  try {
+    if (runId === undefined) client.endProfileRun();
+    else client.beginProfileRun(runId);
+  } catch {
+    // no profiles on this client
   }
 }
 
@@ -273,6 +309,11 @@ export function __setStashBytesCapForTests(bytes?: number): void {
 }
 // Requests pre-recalled per step of a large addRequests() list (5 bulk calls).
 export const PRE_RECALL_SLICE = 500;
+/**
+ * Request identities pre-recalled in one run() (see preRecalledKeys). Past it, new
+ * identities are not tracked: a repeat enqueue is pre-recalled again (metered), never dropped.
+ */
+export const MAX_PRE_RECALLED_KEYS = 200_000;
 // Longest a slice waits for stash room before degrading to FIFO eviction.
 export const PRE_RECALL_STASH_WAIT_MS = 30_000;
 // Longest a request handler waits for room in a full background learn backlog.
@@ -424,6 +465,33 @@ function userDataForCallback(userData: Record<string, unknown> | undefined): Rec
   return out;
 }
 
+/** A dataset id/name was passed as pushData's 2nd argument (Crawlee 3 context/crawler.pushData). */
+function hasDatasetArg(rest: unknown[]): boolean {
+  return rest[0] !== undefined && rest[0] !== null && rest[0] !== "";
+}
+
+let duplicateCrawleeWarned = false;
+
+/**
+ * Warn once when the `crawlee` this SDK resolves is not the copy the crawler uses
+ * (two installed copies): pushes made through the other copy's Dataset class are
+ * then not captured. Never throws.
+ */
+async function warnDuplicateCrawlee(defaultDataset: object, logger: Logger): Promise<void> {
+  if (duplicateCrawleeWarned) return;
+  try {
+    const { Dataset } = (await import("crawlee")) as { Dataset?: { prototype: object } };
+    if (Dataset && !(defaultDataset instanceof (Dataset as unknown as new () => object))) {
+      duplicateCrawleeWarned = true;
+      logger.warn(
+        "captureDatasetPushes: two copies of crawlee are installed — pushes made through the other copy are not learned. Deduplicate crawlee (npm ls crawlee).",
+      );
+    }
+  } catch (importErr) {
+    logger.debug(`captureDatasetPushes: duplicate check skipped: ${importErr}`);
+  }
+}
+
 /**
  * Get the current request context (used by pushData wrapper)
  */
@@ -488,7 +556,10 @@ interface RequestHandlerContext {
     info: (message: string) => void;
     debug: (message: string) => void;
   };
-  pushData?: (data: Record<string, unknown> | Record<string, unknown>[]) => Promise<void>;
+  pushData?: (
+    data: Record<string, unknown> | Record<string, unknown>[],
+    datasetIdOrName?: string,
+  ) => Promise<void>;
   /** FetchBrain context - check if the brain knows this URL */
   brain?: FetchBrainContext;
   [key: string]: unknown;
@@ -527,17 +598,27 @@ function shouldRunHandler(
 export class FetchBrain {
   private client: FetchBrainClient;
   private logger: Logger;
+  private profileRecords: boolean;
 
   constructor(config: FetchBrainConfig) {
     this.client = new FetchBrainClient(config);
+    this.profileRecords =
+      config.profiles !== false &&
+      (config.profiles === true || config.profileOnly === true || config.learning !== false);
     this.logger = createLogger(config.debug ? "debug" : "info", true);
   }
 
   /**
    * Recall whether FetchBrain "knows" a URL
    */
-  async recall(options: { url: string; memory?: string }) {
-    const result = await this.client.recall({ url: options.url });
+  async recall(options: {
+    url: string;
+    method?: string;
+    uniqueKey?: string;
+    memory?: MemoryDepth;
+  }): Promise<{ known: boolean; data?: LearnedData }> {
+    const { memory, ...request } = options;
+    const result = await this.client.recall(request, memory);
     return {
       known: result.known,
       data: result.data,
@@ -545,10 +626,38 @@ export class FetchBrain {
   }
 
   /**
-   * "Teach" FetchBrain new data
+   * "Teach" FetchBrain new data. The records also join this process's profile
+   * report (field names and counts only), sent hourly and by flush().
    */
-  async learn(options: { url: string; data: Record<string, unknown> }) {
-    return this.client.learn({ url: options.url }, options.data);
+  async learn(request: RawRequest, data: LearnedData): Promise<LearnResponse> {
+    try {
+      // By default only records that are also learned are profiled; profiles: true
+      // (or profileOnly) profiles them with learning off too.
+      if (this.profileRecords) {
+        const records = (Array.isArray(data) ? data : [data]).filter(
+          (r): r is Record<string, unknown> => r !== null && typeof r === "object" && !Array.isArray(r),
+        );
+        this.client.profile(labelText(request?.label), records);
+      }
+    } catch (err) {
+      this.logger.debug(`Profile skipped: ${err}`);
+    }
+    return this.client.learn(request, data);
+  }
+
+  /**
+   * Send what is still pending: queued learns and the profile report. Call it
+   * before a script that uses learn() exits. Never throws.
+   */
+  async flush(): Promise<void> {
+    try {
+      await this.client.flushLearnBatch();
+    } catch (err) {
+      this.logger.debug(`Learn flush skipped: ${err}`);
+    }
+    await this.client.flushProfiles();
+    // Each flush() closes one manual "run": later reports carry a new run id.
+    this.client.rotateProfileRunId();
   }
 
   /**
@@ -573,6 +682,15 @@ export class FetchBrain {
     crawler: T,
     config: FetchBrainConfig,
   ): T & { fetchBrain: EnhancedClient } {
+    // profileOnly: no record leaves the process — no recall, no learning; every handler runs.
+    if (config.profileOnly === true) config = { ...config, recall: false, learning: false };
+    // Data health profiles (field names and counts). By default only pages whose records
+    // are also sent to FetchBrain (learning on, label not in skipLabels) are profiled;
+    // profiles: true profiles every page (skipLabels pages included); profileOnly every
+    // page except skipLabels pages (they bypass FetchBrain); profiles: false none.
+    const profilesOn = config.profiles !== false;
+    const profileAll = profilesOn && config.profiles === true;
+    const profilePages = profilesOn && (profileAll || config.profileOnly === true || config.learning !== false);
     const client: EnhancedClient = Object.assign(new FetchBrainClient(config), { capture: noopCapture });
     const logger = createLogger(config.debug ? "debug" : "info", true);
     // recall:false (observe): never recall or skip — every page runs and is learned.
@@ -604,6 +722,8 @@ export class FetchBrain {
       }
       return counts;
     };
+    // Error records (isError) counted per key for the run report.
+    const runErrors = new Map<string, number>();
     // Background learns whose result has not been counted into runStats yet.
     const pendingLearns = new Set<Promise<void>>();
 
@@ -648,6 +768,10 @@ export class FetchBrain {
     // never executes (e.g. a resumed persisted queue dedups it) are bounded by FIFO
     // eviction at MAX_STASH_ENTRIES — an evicted entry degrades to handler-time recall.
     const preRecalledData = new Map<string, { data: LearnedData; bytes: number }>();
+    // Identities already pre-recalled this run (cleared at run start): the same URL
+    // enqueued from many handlers is recalled (and metered) once. A repeat is left
+    // as is — Crawlee dedups it, or it falls back to handler-time recall.
+    const preRecalledKeys = new Set<string>();
     let stashBytes = 0;
     // Set by the first request handler call: until then nothing consumes the stash.
     let crawlStarted = false;
@@ -694,6 +818,42 @@ export class FetchBrain {
         }
       }
       return undefined;
+    };
+
+    // Opt-in: learn records pushed to the crawler's dataset by any path (static
+    // Dataset.pushData, Actor.pushData, crawler.pushData, listed named datasets).
+    // The patch is installed for the duration of each run() (see capture.ts).
+    const captureOn = config.captureDatasetPushes === true;
+    if (captureOn) setCaptureDebug(config.debug === true);
+    const startDatasetCapture = async (): Promise<(() => void) | undefined> => {
+      try {
+        const getDataset = (crawler as { getDataset?: (idOrName?: string) => Promise<object> }).getDataset;
+        if (typeof getDataset !== "function") {
+          logger.warn("captureDatasetPushes: this crawler has no getDataset() — dataset pushes are not captured");
+          return undefined;
+        }
+        const defaultDataset = await getDataset.call(crawler);
+        // Listed named datasets match lazily by name or id at push time: opening
+        // them here would create (persistent, on Apify) storages never pushed to.
+        const listed = new Set(config.datasets ?? []);
+        await warnDuplicateCrawlee(defaultDataset, logger);
+        const field = (d: unknown, k: "id" | "name") =>
+          d && typeof d === "object" ? (d as Record<string, unknown>)[k] : undefined;
+        const defaultId = field(defaultDataset, "id");
+        return installDatasetCapture(Object.getPrototypeOf(defaultDataset), (dataset) => {
+          // Only pushes made inside THIS crawler's handlers, to its default or listed datasets.
+          if (getCurrentContext()?.client !== client) return false;
+          if (dataset === defaultDataset) return true;
+          const id = field(dataset, "id");
+          if (id !== undefined && id === defaultId) return true;
+          if (listed.size === 0) return false;
+          const name = field(dataset, "name");
+          return (typeof name === "string" && listed.has(name)) || (typeof id === "string" && listed.has(id));
+        });
+      } catch (captureErr) {
+        logger.debug(`captureDatasetPushes: capture not installed: ${captureErr}`);
+        return undefined;
+      }
     };
 
     // Labels that bypass FetchBrain entirely (no recall/learn/brain).
@@ -1036,17 +1196,29 @@ export class FetchBrain {
           logger.debug(`Bypassing FetchBrain for [${label || "default"}]${urlSuffix(logUrlFor(buildRawRequest(request as Record<string, unknown>), config.logUrl))}`);
         }
         const b0 = analyticsOn ? performance.now() : 0;
-        if (collector) {
-          // Bypassed labels still count records, fan-out and custom events; learning stays off.
+        if (collector || profileAll) {
+          // Bypassed labels still count records, fan-out and custom events, and are
+          // profiled; learning stays off.
           const bypassPush = context.pushData;
           if (bypassPush) {
-            context.pushData = async (data: Record<string, unknown> | Record<string, unknown>[]) => {
-              const res = await bypassPush.call(context, data);
+            context.pushData = async (
+              data: Record<string, unknown> | Record<string, unknown>[],
+              ...rest: unknown[]
+            ) => {
+              // A dataset id/name (Crawlee's 2nd argument): the capture patch decides.
+              const push = () => bypassPush.apply(context, [data, ...rest] as Parameters<typeof bypassPush>);
+              let res: void;
+              if (hasDatasetArg(rest)) {
+                res = await push();
+              } else {
+                bypassContext.pushed.push(...(Array.isArray(data) ? data : [data]));
+                res = await asyncContext.run({ ...bypassContext, inWrapperPush: true }, push);
+              }
               noteRecords(aLabel, recordCount(data));
               return res;
             };
           }
-          const flushFanOut = wrapFanOut(context, aLabel);
+          const flushFanOut = collector ? wrapFanOut(context, aLabel) : undefined;
           const bypassContext: RequestContext = {
             request: buildRawRequest(request as Record<string, unknown>),
             client,
@@ -1054,16 +1226,20 @@ export class FetchBrain {
             aiKnown: false,
             relearn: false,
             items: [],
-            capture: captureFor(context, request as AnalyticsRequest, aLabel),
-            records: (n) => noteRecords(aLabel, n),
+            pushed: [],
+            inWrapperPush: false,
+            ...(collector
+              ? { capture: captureFor(context, request as AnalyticsRequest, aLabel), records: (n: number) => noteRecords(aLabel, n) }
+              : {}),
           };
           try {
             await asyncContext.run(bypassContext, async () => {
               await originalHandler.call(crawler, context);
             });
           } finally {
-            flushFanOut();
+            flushFanOut?.();
           }
+          if (profileAll) safeProfile(client, labelText(label), bypassContext.pushed);
         } else {
           await originalHandler.call(crawler, context);
         }
@@ -1195,7 +1371,12 @@ export class FetchBrain {
           use: async () => {
             if (aiResult.known && aiResult.data && originalPushData) {
               usedAIData = true;
-              await originalPushData.call(context, aiResult.data);
+              requestContext.servedFromMemory = true;
+              // Recalled data: never collected by the dataset capture patch.
+              const recalled = aiResult.data;
+              await asyncContext.run({ ...requestContext, inWrapperPush: true }, () =>
+                originalPushData.call(context, recalled),
+              );
               noteRecords(aLabel, recordCount(aiResult.data));
               if (config.debug) logger.debug(`Used brain data${urlSuffix(shownUrl())}`);
               await fireOnRecalled(aiResult.data);
@@ -1274,22 +1455,46 @@ export class FetchBrain {
         // time kept only the last — 500 learned, 100 recalled). Collecting also
         // keeps pushData off the network: the learn is queued after the handler.
         const learnItems: Record<string, unknown>[] = [];
+        // Every record the handler pushed (learned or not), for profiling.
+        const pushedItems: Record<string, unknown>[] = [];
         // With analytics on, pushes are also counted as records (learning on or off).
-        if (originalPushData && (config.learning !== false || collector)) {
-          context.pushData = async (data: Record<string, unknown> | Record<string, unknown>[]) => {
+        // With dataset capture on, the wrapper is needed so its pushes are not collected twice.
+        if (
+          originalPushData &&
+          (config.learning !== false || collector || captureOn || profilePages || typeof config.isError === "function")
+        ) {
+          context.pushData = async (
+            data: Record<string, unknown> | Record<string, unknown>[],
+            ...rest: unknown[]
+          ) => {
+            // Crawlee 3's context.pushData(data, datasetIdOrName): forwarded as-is.
+            // Such a push is never collected here: with captureDatasetPushes the
+            // capture patch decides (default or listed dataset); without it, only
+            // default-dataset pushes are learned.
+            if (hasDatasetArg(rest)) {
+              const res = await originalPushData.apply(context, [data, ...rest] as Parameters<typeof originalPushData>);
+              noteRecords(aLabel, recordCount(data));
+              return res;
+            }
+            const items = Array.isArray(data) ? data : [data];
             // Skip learning if the developer used brain data via use(), or the
             // brain already knows this URL (no need to re-learn).
             if (config.learning !== false && !usedAIData && (!aiResult.known || relearn)) {
-              learnItems.push(...(Array.isArray(data) ? data : [data]));
+              learnItems.push(...items);
             }
-            const res = await originalPushData.call(context, data);
+            if (!usedAIData) pushedItems.push(...items);
+            // Collected above: the dataset capture patch skips this push (scoped
+            // to this call, so a concurrent Dataset.pushData is still captured).
+            const res = await asyncContext.run({ ...requestContext, inWrapperPush: true }, () =>
+              originalPushData.apply(context, [data, ...rest] as Parameters<typeof originalPushData>),
+            );
             noteRecords(aLabel, recordCount(data));
             return res;
           };
         }
         const flushFanOut = collector ? wrapFanOut(context, aLabel) : undefined;
 
-        // Run handler with async context (for Dataset.pushData interception)
+        // Run handler with async context (for the pushData() export)
         const requestContext: RequestContext = {
           request: rawRequest,
           client,
@@ -1297,6 +1502,8 @@ export class FetchBrain {
           aiKnown: aiResult.known,
           relearn,
           items: learnItems,
+          pushed: pushedItems,
+          inWrapperPush: false,
           ...(collector
             ? { capture: captureFor(context, request as AnalyticsRequest, aLabel), records: (n: number) => noteRecords(aLabel, n) }
             : {}),
@@ -1327,8 +1534,21 @@ export class FetchBrain {
           logger.debug(`Run stats skipped: ${countErr}`);
         }
 
-        // A page we would have learned from that pushed nothing counts as empty.
-        if (
+        // Error records (isError) never reach memory and are counted per key. Counted
+        // from everything the handler pushed (not only what would be learned), so
+        // learning:false and alwaysRun pages are covered; a page served from memory
+        // pushes nothing here. Applied to the final lists, so every push path is covered.
+        const split = splitErrors(pushedItems, config, logger);
+        if (split.errors.size > 0) mergeErrorCounts(runErrors, split.errors);
+        const toLearn = splitErrors(learnItems, config, logger).ok;
+        // This page's records join the run's profiles (the client drops isError records).
+        if (profilePages) safeProfile(client, labelText(request.label), pushedItems);
+
+        // A page we would have learned from that pushed nothing counts as empty;
+        // one whose records were all errors counts as failed.
+        if (counts && pushedItems.length > 0 && split.ok.length === 0) {
+          counts.failed++;
+        } else if (
           counts &&
           learnItems.length === 0 &&
           originalPushData &&
@@ -1342,16 +1562,16 @@ export class FetchBrain {
         // Learn only a page whose handler SUCCEEDED (a throw above skips this, so a
         // half-parsed page is never remembered). Not awaited: the learn batcher
         // sends it in the background and run() flushes whatever is still pending.
-        if (learnItems.length > 0 && !usedAIData && (!aiResult.known || relearn)) {
+        if (toLearn.length > 0 && !usedAIData && (!aiResult.known || relearn)) {
           // When the background backlog is full (API slower than the crawl), hold
           // this handler briefly so the crawl slows to the API's pace. Bounded:
           // past the wait the learn is dropped, never the crawl stalled.
           await client.waitForLearnRoom(LEARN_ROOM_WAIT_MS);
           const pending = client
-            .learn(rawRequest, learnItems.length === 1 ? learnItems[0] : learnItems)
+            .learn(rawRequest, toLearn.length === 1 ? toLearn[0] : toLearn)
             .then((res) => {
               // Count only what the API accepted (not refused, oversized, paused).
-              if (res.status !== "rejected") runStats.learned += learnItems.length;
+              if (res.status !== "rejected") runStats.learned += toLearn.length;
             })
             .catch((learnErr) => logger.debug(`Learn failed: ${learnErr}`));
           pendingLearns.add(pending);
@@ -1459,6 +1679,7 @@ export class FetchBrain {
       const originalRun = crawlerAny.run.bind(crawlerAny);
       crawlerAny.run = async (...args: unknown[]) => {
         runStats.startTime = Date.now();
+        preRecalledKeys.clear();
         // A new run retries recall once even if an earlier run hit the monthly limit
         // (plans can reset between runs); a still-capped account stops recall again.
         safeBeginRun(client);
@@ -1480,6 +1701,8 @@ export class FetchBrain {
         };
         const changeBase = safeChangeStats(client);
         const runId = nextRunId();
+        // Profile reports carry this run's id: hourly while it runs, then at its end.
+        if (profilesOn) safeProfileRun(client, runId);
         let analyticsQueue: AnalyticsQueue | undefined;
         // Same buyer hash as on events; undefined when analytics is inert or an input is missing.
         let reportClient: string | undefined;
@@ -1630,7 +1853,14 @@ export class FetchBrain {
             }
             const showChanged = observe || config.changeDetection?.enabled === true || changes.changed > 0;
 
-            if (observe) {
+            if (config.profileOnly === true) {
+              logger.info(
+                `📋 Profile-only run finished: scraped: ${run.scraped}` +
+                  (skipLabels ? `, bypassed: ${run.bypassed}` : "") +
+                  `, duration: ${duration}s` +
+                  usageWarningsSummary(client),
+              );
+            } else if (observe) {
               logger.info(
                 `👀 Observe run finished: learned: ${run.learned}, scraped: ${run.scraped}, changed: ${changes.changed}` +
                   (skipLabels ? `, bypassed: ${run.bypassed}` : "") +
@@ -1659,7 +1889,7 @@ export class FetchBrain {
             // preRecall off.
             if (!observe && run.lateRecalls > 0 && !crawlerAny.retryOnBlocked && config.preRecall !== false) {
               logger.info(
-                `${run.lateRecalls} ${run.lateRecalls === 1 ? "page was" : "pages were"} recalled after ${run.lateRecalls === 1 ? "it was" : "they were"} fetched; enqueue them with context.crawler.addRequests([...]) to skip the fetch (non-GET requests also need an explicit uniqueKey).`,
+                `${run.lateRecalls} ${run.lateRecalls === 1 ? "page was" : "pages were"} recalled after ${run.lateRecalls === 1 ? "it was" : "they were"} fetched; enqueue them with context.addRequests([...]) to skip the fetch (non-GET requests also need an explicit uniqueKey).`,
               );
             }
 
@@ -1690,6 +1920,7 @@ export class FetchBrain {
                   lateRecalls: observe ? changes.known : run.lateRecalls,
                   bypassed: run.bypassed,
                   labels,
+                  ...(runErrors.size > 0 ? { errors: Object.fromEntries(runErrors) } : {}),
                   ...(reportClient ? { client: reportClient } : {}),
                   ...(reportAnalytics ? { analytics: reportAnalytics } : {}),
                 });
@@ -1726,14 +1957,24 @@ export class FetchBrain {
         const events = crawlerAny.events as
           | { on?: (e: string, fn: () => void) => unknown; off?: (e: string, fn: () => void) => unknown }
           | undefined;
-        const onAborting = () => void finishRun("aborted");
-        const onMigrating = () => void finishRun("migrated");
+        // The profile flush is not part of finishRun (which runs once): pages handled
+        // after an abort-time flush are still sent by the flush at the run's end.
+        const flushProfiles = () => (profilesOn ? safeFlushProfiles(client) : Promise.resolve());
+        const onAborting = () => {
+          void flushProfiles();
+          void finishRun("aborted");
+        };
+        const onMigrating = () => {
+          void flushProfiles();
+          void finishRun("migrated");
+        };
         try {
           events?.on?.("aborting", onAborting);
           events?.on?.("migrating", onMigrating);
         } catch (listenErr) {
           logger.debug(`Run end listeners skipped: ${listenErr}`);
         }
+        const stopDatasetCapture = captureOn ? await startDatasetCapture() : undefined;
         let status: RunStatus = "succeeded";
         try {
           const result = await originalRun(...args);
@@ -1753,7 +1994,13 @@ export class FetchBrain {
           } catch (listenErr) {
             logger.debug(`Run end listeners skipped: ${listenErr}`);
           }
-          await finishRun(status);
+          try {
+            stopDatasetCapture?.();
+          } catch (captureErr) {
+            logger.debug(`captureDatasetPushes: uninstall failed: ${captureErr}`);
+          }
+          await Promise.all([finishRun(status), flushProfiles()]);
+          if (profilesOn) safeProfileRun(client, undefined);
         }
       };
     }
@@ -1764,11 +2011,10 @@ export class FetchBrain {
     // lets known requests skip navigation entirely (request.skipNavigation) and removes
     // the per-request recall round-trip for the rest. `run(startRequests)` funnels
     // through addRequests, so wrapping it covers both entry points.
-    // Note: this covers ARRAY input to crawler.addRequests()/run(requests) only.
-    // Crawlee's context-level helpers (`enqueueLinks()`, the context `addRequests()`)
-    // feed the queue via generators/other paths and pass through un-recalled — inside
-    // a handler, enqueue follow-ups with `context.crawler.addRequests([...])` to get
-    // pre-recall (see README).
+    // Covers array and (async) iterable input to crawler.addRequests()/run(requests)
+    // and the context `addRequests()` (which calls it). `enqueueLinks()` feeds the
+    // queue another way and passes through un-recalled — enqueue follow-ups with
+    // `context.addRequests([...])` to get pre-recall (see README).
     if (!observe && config.preRecall !== false && typeof crawlerAny.addRequests === "function") {
       const originalAddRequests = crawlerAny.addRequests.bind(crawlerAny);
       if (crawlerAny.retryOnBlocked) {
@@ -1797,9 +2043,14 @@ export class FetchBrain {
             // enqueue-time recall would query the wrong identity — leave those to the
             // handler-time recall, which sees the computed key.
             const candidateIdx: number[] = [];
+            const reserved: string[] = [];
             for (let i = 0; i < slice.length; i++) {
               const r = slice[i] as EnqueuedRequest;
               if (!r || typeof r.url !== "string") continue;
+              // Already pre-recalled this run (another handler enqueued it): no second
+              // recall. Checked before the marker strip below, so an instance annotated
+              // earlier in this run keeps its annotation.
+              if (preRecalledKeys.has(stashKey(r as { url: string }))) continue;
               // A marker already in userData is OUR annotation from a previous
               // enqueue/run (Request instances are annotated in place and may be
               // reused) — not user intent. Strip it, and the skipNavigation we set
@@ -1817,19 +2068,36 @@ export class FetchBrain {
               if (r.skipNavigation) continue;
               if (skipLabels && skipLabels.has(r.label || "default")) continue;
               if ((r.method ?? "GET").toUpperCase() !== "GET" && !r.uniqueKey) continue;
+              // Reserved before the recall, so concurrent handlers enqueuing the same
+              // identity don't both recall it; released below when no answer came.
+              const key = stashKey(r as { url: string });
+              if (preRecalledKeys.size < MAX_PRE_RECALLED_KEYS) {
+                if (preRecalledKeys.has(key)) continue; // a duplicate within this slice
+                preRecalledKeys.add(key);
+                reserved.push(key);
+              }
               candidateIdx.push(i);
             }
             if (candidateIdx.length > 0) {
               const rawRequests = candidateIdx.map((i) =>
                 buildRawRequest(slice[i] as Record<string, unknown>),
               );
-              const results = await client.recallBulk(rawRequests);
+              let results: Awaited<ReturnType<typeof client.recallBulk>>;
+              try {
+                results = await client.recallBulk(rawRequests);
+              } catch (err) {
+                for (const key of reserved) preRecalledKeys.delete(key);
+                throw err;
+              }
               let known = 0;
               candidateIdx.forEach((reqIdx, j) => {
                 const result = results[j];
                 // On fallback (API degraded) stash nothing — the handler-time recall
-                // path stays as the retry.
-                if (!result || result.fallback) return;
+                // path stays as the retry, and a later enqueue may pre-recall it again.
+                if (!result || result.fallback) {
+                  preRecalledKeys.delete(stashKey(slice[reqIdx] as { url: string }));
+                  return;
+                }
                 const r = slice[reqIdx] as EnqueuedRequest;
                 if (result.known && result.data) {
                   // Marker in userData (persisted, tiny); payload in the in-process map.
@@ -1878,7 +2146,105 @@ export class FetchBrain {
         }
       };
 
-      crawlerAny.addRequests = async (requests: unknown, options?: unknown) => {
+      // Never mutate caller-owned inputs: a startRequests array reused for a second
+      // run (or shared between crawlers) must not carry this run's stash into the
+      // next. Strings are normalized, plain option objects shallow-cloned; Crawlee
+      // Request instances pass through as-is (cloning would drop their internal
+      // state) and are the one case annotated in place.
+      const normalizeRequest = (r: unknown): unknown => {
+        if (typeof r === "string") return { url: r };
+        if (r && typeof r === "object" && Object.getPrototypeOf(r) === Object.prototype) {
+          return { ...r };
+        }
+        return r;
+      };
+      // Pre-recall a slice, except requests Crawlee will drop for crawl depth
+      // (context.addRequests marks children with crawlDepth): recalling them would
+      // meter pages that are never crawled.
+      const preRecallEligible = async (slice: unknown[], retryOnBlocked: boolean) => {
+        const max = (crawlerAny as { maxCrawlDepth?: number }).maxCrawlDepth;
+        const eligible =
+          max === undefined
+            ? slice
+            : slice.filter((r) => {
+                const depth = (r as { crawlDepth?: unknown } | null)?.crawlDepth;
+                return !(typeof depth === "number" && depth > max);
+              });
+        if (eligible.length > 0) await preRecallSlice(eligible, retryOnBlocked);
+      };
+      // How long a partly filled slice waits on a slow (async) source before it
+      // is recalled and handed to Crawlee anyway.
+      const ITERABLE_FLUSH_MS = 50;
+
+      crawlerAny.addRequests = async (requestsIn: unknown, options?: unknown) => {
+        const requests = requestsIn;
+        const iterable = requestsIn as { [Symbol.iterator]?: unknown; [Symbol.asyncIterator]?: unknown } | null;
+        if (
+          iterable &&
+          typeof iterable === "object" &&
+          !Array.isArray(iterable) &&
+          (typeof iterable[Symbol.iterator] === "function" || typeof iterable[Symbol.asyncIterator] === "function")
+        ) {
+          // Crawlee's context.addRequests() hands over a generator. Never drain it
+          // up front (it may be long or endless): pull PRE_RECALL_SLICE at a time,
+          // pre-recall each slice and feed Crawlee lazily. A source error is
+          // thrown inside the generator Crawlee iterates, so it surfaces as it
+          // would without FetchBrain.
+          const retryOnBlocked = Boolean((crawlerAny as { retryOnBlocked?: boolean }).retryOnBlocked);
+          const state = { gaveUp: false };
+          let started = false;
+          const lazyFromIterable = async function* () {
+            started = true;
+            const it: AsyncIterator<unknown> =
+              typeof iterable![Symbol.asyncIterator] === "function"
+                ? (requestsIn as AsyncIterable<unknown>)[Symbol.asyncIterator]()
+                : (async function* () {
+                    yield* requestsIn as Iterable<unknown>;
+                  })();
+            let pending: Promise<IteratorResult<unknown>> | null = null;
+            let done = false;
+            let buffer: unknown[] = [];
+            try {
+              while (!done) {
+                pending ??= it.next();
+                let step: IteratorResult<unknown> | "timeout";
+                if (buffer.length > 0) {
+                  let timer: ReturnType<typeof setTimeout> | undefined;
+                  const timeout = new Promise<"timeout">((r) => {
+                    timer = setTimeout(() => r("timeout"), ITERABLE_FLUSH_MS);
+                  });
+                  step = await Promise.race([pending, timeout]);
+                  clearTimeout(timer);
+                } else {
+                  step = await pending;
+                }
+                if (step !== "timeout") {
+                  pending = null;
+                  if (step.done) done = true;
+                  else buffer.push(normalizeRequest(step.value));
+                }
+                if (buffer.length >= PRE_RECALL_SLICE || (buffer.length > 0 && (done || step === "timeout"))) {
+                  const slice = buffer;
+                  buffer = [];
+                  await waitForStashRoom(slice.length, state);
+                  await preRecallEligible(slice, retryOnBlocked);
+                  yield* slice;
+                }
+              }
+            } finally {
+              if (!done) void it.return?.(undefined)?.catch?.(() => {});
+            }
+          };
+          try {
+            return await originalAddRequests(lazyFromIterable(), options);
+          } catch (err) {
+            // Crawlee < 3.13.9 rejects iterable input before pulling anything: only
+            // then (nothing consumed) hand it the caller's own input unchanged.
+            if (started || !isIterableInputRejection(err)) throw err;
+            logger.debug("preRecall: this Crawlee version does not accept lazy request lists; passing through");
+            return originalAddRequests(requestsIn, options);
+          }
+        }
         if (!Array.isArray(requests) || requests.length === 0) {
           return originalAddRequests(requests, options);
         }
@@ -1890,21 +2256,10 @@ export class FetchBrain {
         const retryOnBlocked = Boolean(
           (crawlerAny as { retryOnBlocked?: boolean }).retryOnBlocked,
         );
-        // Never mutate caller-owned inputs: a startRequests array reused for a second
-        // run (or shared between crawlers) must not carry this run's stash into the
-        // next. Strings are normalized, plain option objects shallow-cloned; Crawlee
-        // Request instances pass through as-is (cloning would drop their internal
-        // state) and are the one case annotated in place.
-        const batch: unknown[] = requests.map((r) => {
-          if (typeof r === "string") return { url: r };
-          if (r && typeof r === "object" && Object.getPrototypeOf(r) === Object.prototype) {
-            return { ...r };
-          }
-          return r;
-        });
+        const batch: unknown[] = requests.map(normalizeRequest);
 
         if (batch.length <= PRE_RECALL_SLICE) {
-          await preRecallSlice(batch, retryOnBlocked);
+          await preRecallEligible(batch, retryOnBlocked);
           return originalAddRequests(batch, options);
         }
 
@@ -1919,7 +2274,7 @@ export class FetchBrain {
           for (let i = 0; i < batch.length; i += PRE_RECALL_SLICE) {
             const slice = batch.slice(i, i + PRE_RECALL_SLICE);
             await waitForStashRoom(slice.length, state);
-            await preRecallSlice(slice, retryOnBlocked);
+            await preRecallEligible(slice, retryOnBlocked);
             yield* slice;
           }
         }
@@ -1940,7 +2295,7 @@ export class FetchBrain {
           // handler time (the same outcome eviction gave before lazy lists existed).
           const eager = batch.slice(0, MAX_STASH_ENTRIES);
           for (let i = 0; i < eager.length && stashBytes < stashBytesCap; i += PRE_RECALL_SLICE) {
-            await preRecallSlice(eager.slice(i, i + PRE_RECALL_SLICE), retryOnBlocked);
+            await preRecallEligible(eager.slice(i, i + PRE_RECALL_SLICE), retryOnBlocked);
           }
           return originalAddRequests(batch, options);
         }
@@ -2001,20 +2356,26 @@ export async function pushData(
   const ctx = getCurrentContext();
 
   // Learn if we're in a FetchBrain-enhanced request and the brain doesn't already know
-  if (ctx && ctx.learning && (!ctx.aiKnown || ctx.relearn)) {
+  if (ctx && ctx.learning && !ctx.servedFromMemory && (!ctx.aiKnown || ctx.relearn)) {
     // Collected with the page's other items; the enhanced handler learns them
     // together once it succeeds (see the requestHandler wrapper).
     ctx.items.push(...(Array.isArray(data) ? data : [data]));
   }
+  if (ctx && !ctx.servedFromMemory) ctx.pushed.push(...(Array.isArray(data) ? data : [data]));
 
-  // Open named dataset if name provided and dataset has open method
-  if (datasetName && dataset.open) {
-    const namedDataset = await dataset.open(datasetName);
-    await namedDataset.pushData(data);
-  } else {
-    // Push to dataset directly (default or pre-opened instance)
-    await dataset.pushData(data);
-  }
+  const push = async () => {
+    // Open named dataset if name provided and dataset has open method
+    if (datasetName && dataset.open) {
+      const namedDataset = await dataset.open(datasetName);
+      await namedDataset.pushData(data);
+    } else {
+      // Push to dataset directly (default or pre-opened instance)
+      await dataset.pushData(data);
+    }
+  };
+  // Collected above: the dataset capture patch must not collect it again.
+  if (ctx) await asyncContext.run({ ...ctx, inWrapperPush: true }, push);
+  else await push();
   try {
     ctx?.records?.(Array.isArray(data) ? data.length : 1);
   } catch {

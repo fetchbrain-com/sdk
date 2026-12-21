@@ -1,0 +1,95 @@
+---
+title: Profiles Endpoint
+description: "Send a run's Data health profile: field names and counts, never values"
+---
+
+## Endpoint
+
+```http
+POST https://api.fetchbrain.com/v1/profiles
+```
+
+The SDK sends this for you at the end of each run, every hour on long runs, and
+when Crawlee announces an abort or a migration (turn it off with
+`profiles: false`). Each report covers the records pushed since the previous one;
+FetchBrain merges every report into the scraper's daily profile and judges drift
+on that.
+
+## Request
+
+```json
+{
+  "runId": "d7f1c3a2-5b7e-4f0e-9b1a-2c4d6e8f0a1b",
+  "report": {
+    "profiles": {
+      "DETAIL": {
+        "total": 250,
+        "fields": {
+          "title": { "filled": 250, "type": "string" },
+          "price": { "filled": 200, "type": "number" },
+          "images[]": { "filled": 240, "type": "array" },
+          "images[].url": { "filled": 240, "type": "string" }
+        }
+      }
+    },
+    "breaches": [
+      { "label": "DETAIL", "field": "price", "kind": "below_min_fill", "fill": 0.8, "min": 0.95 }
+    ]
+  }
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `runId` | string | The run's id (the same as its run report) |
+| `build` | string | Build id, only with `refreshOnRebuild` |
+| `report.profiles` | object | Per label: `total` records and, per field path, `filled` count and majority `type` (`string`, `number`, `boolean`, `object`, `array` or `null`). Unlabeled records are keyed `_nolabel:<shape>` |
+| `report.breaches` | array | Contract breaches: `label`, `field`, `kind` (`required_missing` or `below_min_fill`), `fill` and `min` (0..1) |
+
+No record values are ever sent. A key that looks like data (a URL, an email, a
+UUID, 6 or more digits in a row, or anything but 1-64 characters of letters,
+digits, `_ $ @ . -`) is sent as the path segment `<key>`.
+
+## Response
+
+```json
+{
+  "drift": [
+    { "label": "DETAIL", "field": "price", "kind": "contract", "from": 0.95, "to": 0.8 }
+  ]
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `drift` | array | Findings for this scraper: `fill_drop`, `missing`, `type_changed`, or `contract` (`from` = the minimum, `to` = the fill seen) |
+| `overPlan` | boolean | `true` when the account has more active scrapers than its plan includes; the report was not stored |
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| New labels per scraper per UTC day | 20 (each build id counts its labels separately; labels the scraper already has today always count) |
+| Reports per scraper per hour | 60 |
+| Reports per account per hour | 6 per scraper your plan includes, at least 12, at most 600 |
+| Burst | 120 reports a minute per account |
+| Labels per report | 200 (the SDK sends at most 50, plus contract labels) |
+| Fields per label | 100 |
+| Names | Field paths up to 200 characters (a longer one is a `400`); labels are cut to 64 |
+| Body | 4 MB |
+
+Past the daily label limit, the extra labels are not stored and their breaches
+don't alert; the rest of the report is. Past an hourly limit the whole report is
+accepted but not stored: drift compares fill rates, so a dropped report only thins
+the day's sample.
+
+## Status codes
+
+| Status | Meaning | The SDK |
+| --- | --- | --- |
+| `200` | Stored and judged. Also returned, with nothing stored, over an hourly limit (`{ "drift": [] }`) or over the plan's scraper limit (`overPlan: true`) | Done |
+| `400` | Malformed report (bad JSON, wrong types, too large) | Drops it, not resent |
+| `429` | Too many reports in a burst | Keeps it and resends it with the next report |
+| `503` | The report could not be written; nothing was stored | Keeps it and resends it with the next report |
+
+A malformed contract breach (for example a `min` outside 0..1) is skipped, not a `400`.

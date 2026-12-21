@@ -5,6 +5,7 @@
  */
 
 import type { CustomStats, LabelStats, PatternStats } from "./analytics/collector";
+import type { Contracts } from "./profile";
 
 /** How far back the brain recalls: fresh=1h, recent=24h, standard=7d, deep=30d */
 export type MemoryDepth = "fresh" | "recent" | "standard" | "deep";
@@ -17,11 +18,14 @@ export interface ChangeDetectionConfig {
   ignoreFields?: string[];
 }
 
-/** A scraper-drift finding: a field whose fill rate or type shifted. */
+/**
+ * A scraper-drift finding: a field whose fill rate or type shifted, or (`contract`)
+ * a field below its contract's fill (`from` = the minimum, `to` = the fill seen).
+ */
 export interface DriftItem {
   label: string;
   field: string;
-  kind: "fill_drop" | "missing" | "type_changed";
+  kind: "fill_drop" | "missing" | "type_changed" | "contract";
   /** Fill rate 0..1 (or a type name for type_changed). */
   from: number | string;
   to: number | string;
@@ -65,6 +69,8 @@ export interface RunReport {
   /** Pages handled outside FetchBrain (`skipLabels`). Per run() call. */
   bypassed?: number;
   labels?: Record<string, RunLabelCounts>;
+  /** Error records (`isError`) per `errorKey`; at most 50 keys, keys up to 64 characters. */
+  errors?: Record<string, number>;
   /** Salted buyer hash (same as on analytics events). Omitted without a user id and account salt. */
   client?: string;
   /** Present only when analytics ran for this run. */
@@ -156,6 +162,57 @@ export interface FetchBrainConfig {
   skipLabels?: string[];
 
   /**
+   * Mark a pushed record as an error record (a 404 row, a "not found" marker). Error
+   * records are never learned and are counted per `errorKey` in the run report; a page
+   * whose records all match counts as failed. A throwing function means "not an error".
+   */
+  isError?: (record: Record<string, unknown>) => boolean;
+
+  /**
+   * The report key an error record is counted under (default: `"error"`). Keys are cut to
+   * 64 characters; a run keeps up to 49 distinct keys, the rest counted as `"other"`.
+   */
+  errorKey?: (record: Record<string, unknown>) => string;
+
+  /**
+   * Learn records a request handler writes to the crawler's dataset by any path —
+   * the static `Dataset.pushData`, `Actor.pushData`, `crawler.pushData`,
+   * `Dataset.open()` — not only `context.pushData` (default: false). Pushes outside
+   * a request handler (failedRequestHandler, after `run()`) are never learned.
+   * Crawlee 3 / apify 3.
+   */
+  captureDatasetPushes?: boolean;
+
+  /**
+   * Named datasets whose pushes are also learned when `captureDatasetPushes` is on
+   * (default: none — only the crawler's default dataset).
+   */
+  datasets?: string[];
+
+  /**
+   * Send a per-label profile of the records your handlers push (field names, fill
+   * counts and types, never values) to FetchBrain at run end, every hour on long runs,
+   * and on an abort or migration. Drives Data health: drift and contracts.
+   * Default (unset): only pages whose records are learned. `true`: every page, including
+   * `learning: false` and `skipLabels` pages. `false`: none.
+   */
+  profiles?: boolean;
+
+  /**
+   * Fields each label must fill, checked on every profile report: `required` fields
+   * must be filled in every record, `minFill` sets a minimum fill rate (0..1) per field.
+   * Paths as in profiles (`a.b`, `items[].price`). Judged once a label has 20 records.
+   */
+  contracts?: Contracts;
+
+  /**
+   * Monitor data health without sending any record (default: false): no recall, no
+   * learning, every handler runs; only profiles, contracts and run reports are sent.
+   * Overrides `recall` and `learning`.
+   */
+  profileOnly?: boolean;
+
+  /**
    * Recall requests in bulk as they are enqueued (default: true).
    *
    * In HttpCrawler/CheerioCrawler the HTTP fetch happens BEFORE the request handler runs,
@@ -164,10 +221,11 @@ export interface FetchBrainConfig {
    * whole batch in one API call, marks known requests with `skipNavigation` so Crawlee
    * never fetches them, and stashes the result so the handler does no second recall.
    *
-   * Scope: applies to ARRAY input passed to `crawler.addRequests()` / `run(requests)`.
-   * Crawlee's context-level `enqueueLinks()` and context `addRequests()` reach the queue
-   * via other paths and are not pre-recalled (they still get handler-time recall) — in a
-   * handler, enqueue follow-ups with `context.crawler.addRequests([...])` instead.
+   * Scope: applies to array and (async) iterable input passed to `crawler.addRequests()` /
+   * `run(requests)`, and to the context `addRequests()`. Crawlee's context-level
+   * `enqueueLinks()` reaches the queue via another path and is not pre-recalled (it still
+   * gets handler-time recall) — in a handler, enqueue follow-ups with
+   * `context.addRequests([...])` instead.
    * Note known recalls are counted at enqueue time, so known requests the queue later
    * dedups still count as recalls. The recall result is a snapshot as of enqueue: data learned
    * between enqueue and execution is not picked up (the request is simply scraped and

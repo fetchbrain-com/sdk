@@ -131,6 +131,9 @@ export class MockFetchBrain {
     };
   }
 
+  /** Matches FetchBrain.flush(); the mock has nothing queued. */
+  async flush(): Promise<void> {}
+
   async stats(): Promise<StatsResponse> {
     return {
       queries: this._stats.queries,

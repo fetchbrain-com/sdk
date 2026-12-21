@@ -200,3 +200,20 @@ describe("large seed lists", () => {
     expect(recallCallsAtFirstHandler).toBeLessThan(N / 100);
   }, 120_000);
 });
+
+describe("pre-recall dedupe within a run", () => {
+  it("the same URL enqueued from 3 handlers is pre-recalled once; a new run pre-recalls it again", async () => {
+    const api = memoryApi();
+    vi.spyOn(globalThis, "fetch").mockImplementation(api.impl as any);
+    const shared = `${base}/p/shared`;
+    const c = crawler(async ({ request, addRequests }: any) => {
+      if (request.label !== "SHARED") await addRequests([{ url: shared, label: "SHARED" }]);
+    }, {});
+    const sharedRecalls = () =>
+      api.recallCalls().flatMap((call) => call.body.items).filter((it: any) => (it.request.uniqueKey ?? it.request.url) === shared).length;
+    await c.run([`${base}/p/a`, `${base}/p/b`, `${base}/p/c`]);
+    expect(sharedRecalls()).toBe(1);
+    await c.run([`${base}/p/d`]);
+    expect(sharedRecalls()).toBe(2);
+  }, 60_000);
+});

@@ -179,7 +179,7 @@ describe("learn latency", () => {
       const fetchMock = learnApi();
       const brain = new FetchBrain({ apiKey: "fb_test_1", baseUrl: "http://x" });
       let settled = false;
-      const done = brain.learn({ url: "https://x/a", data: { v: 1 } }).then((r) => {
+      const done = brain.learn({ url: "https://x/a" }, { v: 1 }).then((r) => {
         settled = true;
         return r;
       });
