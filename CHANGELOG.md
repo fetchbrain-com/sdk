@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+- `captureDatasetPushes` (default off): learn what a request handler writes to the crawler's dataset by any path —
+  the static `Dataset.pushData`, `Actor.pushData` (apify 3), `crawler.pushData`, `Dataset.open()` — not only
+  `context.pushData`. Each record is learned once. Pushes from `failedRequestHandler`/`errorHandler` or outside a
+  request handler are never learned, and what lands in your dataset never changes. Crawlee 3 / apify 3 only.
+- `datasets`: named datasets (matched by name or id at push time) whose pushes are also learned with
+  `captureDatasetPushes`.
+
+### Changed
+- `FetchBrain.learn(request, data)` replaces `learn({ url, data })`: the first argument is the request
+  (`url`, optional `method`, `uniqueKey`, `userData`, …), so non-GET requests and explicit `uniqueKey`s get their own memory.
+- Requests added with `context.addRequests()` and (async) iterables passed to `crawler.addRequests()` /
+  `crawler.run(requests)` are pre-recalled at enqueue time, streamed slice by slice.
+
+### Fixed
+- `context.pushData(data, datasetIdOrName)` now writes to the named dataset. Previously, with learning on (the
+  default), the SDK's wrapper dropped the dataset argument, so the records landed in the default dataset and were
+  learned. Records pushed to a named dataset are not learned unless it is listed in `datasets` with
+  `captureDatasetPushes`.
+- `FetchBrain.recall` honors its `memory` option.
+- Requests added beyond `maxCrawlDepth` are no longer pre-recalled.
+
 ## [0.17.0] - 2026-12-21
 
 ### Added

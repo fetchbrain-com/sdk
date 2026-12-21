@@ -616,10 +616,13 @@ Not learned (still written to your dataset as usual):
 - Pushes from `failedRequestHandler` or `errorHandler` (a failed request is never
   learned), and pushes outside a request handler, such as after `run()` ends.
 - Recalled data you pushed with `context.brain.use()`.
-- Pushes from another crawler that did not turn the option on, and pushes to a
-  dataset of a different storage configuration than the crawler's (for example a
-  crawler built with its own `Configuration` while you call the static
-  `Dataset.pushData`, which uses the global one).
+- Pushes from another crawler that did not turn the option on.
+- Default-dataset pushes made through a different storage configuration than the
+  crawler's (for example a crawler built with its own `Configuration` while you
+  call the static `Dataset.pushData`, which uses the global one): the default
+  dataset is matched by identity or id, and the two are different datasets.
+  Listed `datasets` are matched by name or id, so they are learned whichever
+  configuration opened them.
 
 The same rules as `context.pushData` apply: a page's records are learned together
 once its handler succeeds. The option never changes what is written to your
