@@ -168,6 +168,48 @@ interface LabelAcc {
   fields: Map<string, FieldAcc>;
 }
 
+/**
+ * Keep only usable contract rules: `minFill` values that are finite numbers in
+ * [0, 1] and `required` entries that are non-empty strings. A user's contract is
+ * never trusted to be well-formed (a `minFill` of 90 meant as a percent would
+ * breach forever); dropped rules are counted, never thrown on.
+ */
+function sanitizeContracts(raw: Contracts | undefined): { contracts?: Contracts; dropped: number } {
+  if (raw === undefined || raw === null) return { dropped: 0 };
+  if (typeof raw !== "object" || Array.isArray(raw)) return { dropped: 1 };
+  const out: Contracts = {};
+  let dropped = 0;
+  for (const label of Object.keys(raw)) {
+    const c = (raw as Record<string, unknown>)[label];
+    if (c === null || typeof c !== "object" || Array.isArray(c)) {
+      dropped++;
+      continue;
+    }
+    const { required, minFill } = c as { required?: unknown; minFill?: unknown };
+    const kept: { required?: string[]; minFill?: Record<string, number> } = {};
+    if (required !== undefined) {
+      if (Array.isArray(required)) {
+        kept.required = required.filter((f): f is string => typeof f === "string" && f.length > 0);
+        dropped += required.length - kept.required.length;
+      } else dropped++;
+    }
+    if (minFill !== undefined) {
+      if (minFill !== null && typeof minFill === "object" && !Array.isArray(minFill)) {
+        const m: Record<string, number> = {};
+        for (const field of Object.keys(minFill)) {
+          const v = (minFill as Record<string, unknown>)[field];
+          if (field.length > 0 && typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1) {
+            Object.defineProperty(m, field, { value: v, enumerable: true, writable: true, configurable: true });
+          } else dropped++;
+        }
+        kept.minFill = m;
+      } else dropped++;
+    }
+    Object.defineProperty(out, label, { value: kept, enumerable: true, writable: true, configurable: true });
+  }
+  return { contracts: out, dropped };
+}
+
 export class ProfileAggregator {
   private accs = new Map<string, LabelAcc>();
   private shapeSigs = new Map<string, string>();
@@ -177,9 +219,16 @@ export class ProfileAggregator {
       maxFields: number;
       maxDepth: number;
       contracts?: Contracts;
-      logger?: { debug(message: string): void };
+      logger?: { debug(message: string): void; warn?(message: string): void };
     },
-  ) {}
+  ) {
+    const { contracts, dropped } = sanitizeContracts(opts.contracts);
+    this.opts = { ...opts, contracts };
+    if (dropped > 0) {
+      const msg = `ignored ${dropped} invalid contract rule(s): minFill values must be numbers from 0 to 1 (0.9 = 90%), required entries non-empty field names`;
+      (opts.logger?.warn ?? opts.logger?.debug)?.call(opts.logger, msg);
+    }
+  }
 
   isEmpty(): boolean {
     return this.accs.size === 0;

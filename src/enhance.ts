@@ -309,6 +309,11 @@ export function __setStashBytesCapForTests(bytes?: number): void {
 }
 // Requests pre-recalled per step of a large addRequests() list (5 bulk calls).
 export const PRE_RECALL_SLICE = 500;
+/**
+ * Request identities pre-recalled in one run() (see preRecalledKeys). Past it, new
+ * identities are not tracked: a repeat enqueue is pre-recalled again (metered), never dropped.
+ */
+export const MAX_PRE_RECALLED_KEYS = 200_000;
 // Longest a slice waits for stash room before degrading to FIFO eviction.
 export const PRE_RECALL_STASH_WAIT_MS = 30_000;
 // Longest a request handler waits for room in a full background learn backlog.
@@ -681,7 +686,8 @@ export class FetchBrain {
     if (config.profileOnly === true) config = { ...config, recall: false, learning: false };
     // Data health profiles (field names and counts). By default only pages whose records
     // are also sent to FetchBrain (learning on, label not in skipLabels) are profiled;
-    // profiles: true (or profileOnly) profiles every page, profiles: false none.
+    // profiles: true profiles every page (skipLabels pages included); profileOnly every
+    // page except skipLabels pages (they bypass FetchBrain); profiles: false none.
     const profilesOn = config.profiles !== false;
     const profileAll = profilesOn && config.profiles === true;
     const profilePages = profilesOn && (profileAll || config.profileOnly === true || config.learning !== false);
@@ -762,6 +768,10 @@ export class FetchBrain {
     // never executes (e.g. a resumed persisted queue dedups it) are bounded by FIFO
     // eviction at MAX_STASH_ENTRIES — an evicted entry degrades to handler-time recall.
     const preRecalledData = new Map<string, { data: LearnedData; bytes: number }>();
+    // Identities already pre-recalled this run (cleared at run start): the same URL
+    // enqueued from many handlers is recalled (and metered) once. A repeat is left
+    // as is — Crawlee dedups it, or it falls back to handler-time recall.
+    const preRecalledKeys = new Set<string>();
     let stashBytes = 0;
     // Set by the first request handler call: until then nothing consumes the stash.
     let crawlStarted = false;
@@ -1669,6 +1679,7 @@ export class FetchBrain {
       const originalRun = crawlerAny.run.bind(crawlerAny);
       crawlerAny.run = async (...args: unknown[]) => {
         runStats.startTime = Date.now();
+        preRecalledKeys.clear();
         // A new run retries recall once even if an earlier run hit the monthly limit
         // (plans can reset between runs); a still-capped account stops recall again.
         safeBeginRun(client);
@@ -2032,9 +2043,14 @@ export class FetchBrain {
             // enqueue-time recall would query the wrong identity — leave those to the
             // handler-time recall, which sees the computed key.
             const candidateIdx: number[] = [];
+            const reserved: string[] = [];
             for (let i = 0; i < slice.length; i++) {
               const r = slice[i] as EnqueuedRequest;
               if (!r || typeof r.url !== "string") continue;
+              // Already pre-recalled this run (another handler enqueued it): no second
+              // recall. Checked before the marker strip below, so an instance annotated
+              // earlier in this run keeps its annotation.
+              if (preRecalledKeys.has(stashKey(r as { url: string }))) continue;
               // A marker already in userData is OUR annotation from a previous
               // enqueue/run (Request instances are annotated in place and may be
               // reused) — not user intent. Strip it, and the skipNavigation we set
@@ -2052,19 +2068,36 @@ export class FetchBrain {
               if (r.skipNavigation) continue;
               if (skipLabels && skipLabels.has(r.label || "default")) continue;
               if ((r.method ?? "GET").toUpperCase() !== "GET" && !r.uniqueKey) continue;
+              // Reserved before the recall, so concurrent handlers enqueuing the same
+              // identity don't both recall it; released below when no answer came.
+              const key = stashKey(r as { url: string });
+              if (preRecalledKeys.size < MAX_PRE_RECALLED_KEYS) {
+                if (preRecalledKeys.has(key)) continue; // a duplicate within this slice
+                preRecalledKeys.add(key);
+                reserved.push(key);
+              }
               candidateIdx.push(i);
             }
             if (candidateIdx.length > 0) {
               const rawRequests = candidateIdx.map((i) =>
                 buildRawRequest(slice[i] as Record<string, unknown>),
               );
-              const results = await client.recallBulk(rawRequests);
+              let results: Awaited<ReturnType<typeof client.recallBulk>>;
+              try {
+                results = await client.recallBulk(rawRequests);
+              } catch (err) {
+                for (const key of reserved) preRecalledKeys.delete(key);
+                throw err;
+              }
               let known = 0;
               candidateIdx.forEach((reqIdx, j) => {
                 const result = results[j];
                 // On fallback (API degraded) stash nothing — the handler-time recall
-                // path stays as the retry.
-                if (!result || result.fallback) return;
+                // path stays as the retry, and a later enqueue may pre-recall it again.
+                if (!result || result.fallback) {
+                  preRecalledKeys.delete(stashKey(slice[reqIdx] as { url: string }));
+                  return;
+                }
                 const r = slice[reqIdx] as EnqueuedRequest;
                 if (result.known && result.data) {
                   // Marker in userData (persisted, tiny); payload in the in-process map.

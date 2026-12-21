@@ -179,9 +179,11 @@ describe("contracts", () => {
   });
 
   it("contract fill never exceeds 1 with array children", () => {
-    const a = mk({ p: { minFill: { "images[].url": 2 } } });
-    a.add("p", items(20, () => ({ images: [{ url: "a" }, { url: "b" }] })));
-    expect(a.drain().breaches[0].fill).toBe(1);
+    // Counted per element, 19 items × 2 urls would read as 38/20 = 1.9 and never breach.
+    const a = mk({ p: { minFill: { "images[].url": 1 } } });
+    a.add("p", items(19, () => ({ images: [{ url: "a" }, { url: "b" }] })));
+    a.add("p", [{ images: [] }]);
+    expect(a.drain().breaches[0].fill).toBe(0.95);
   });
 
   it("no breach at or above min fill", () => {
@@ -256,3 +258,41 @@ describe("URL-like keys", () => {
   });
 });
 
+
+describe("contract sanitizing at construction", () => {
+  it("drops non-finite or out-of-[0,1] minFill values and non-string/empty required entries, with one warning, never throwing", () => {
+    const warns: string[] = [];
+    const contracts = {
+      p: {
+        required: ["sku", "", 42, null, "title"],
+        minFill: { price: 0.9, pct: 90, neg: -0.1, nan: Number.NaN, inf: Number.POSITIVE_INFINITY, str: "0.5", ok0: 0, ok1: 1 },
+      },
+      q: { required: "sku", minFill: [0.5] },
+      r: null,
+    } as unknown as Contracts;
+    let a!: ProfileAggregator;
+    expect(() => {
+      a = new ProfileAggregator({
+        maxFields: 100, maxDepth: 3, contracts,
+        logger: { debug: () => {}, warn: (m: string) => warns.push(m) },
+      });
+    }).not.toThrow();
+    expect(warns).toHaveLength(1);
+    expect(warns[0]).toMatch(/contract/i);
+    // 20 items with nothing filled: only the kept rules breach.
+    a.add("p", Array.from({ length: 20 }, () => ({ other: 1 })));
+    const { breaches } = a.drain();
+    expect(breaches.map((b) => `${b.kind}:${b.field}`).sort()).toEqual([
+      "below_min_fill:ok1", "below_min_fill:price", "required_missing:sku", "required_missing:title",
+    ]);
+  });
+
+  it("valid contracts log nothing", () => {
+    const warns: string[] = [];
+    new ProfileAggregator({
+      maxFields: 100, maxDepth: 3, contracts: { p: { required: ["a"], minFill: { b: 0.5 } } },
+      logger: { debug: () => {}, warn: (m: string) => warns.push(m) },
+    });
+    expect(warns).toEqual([]);
+  });
+});
