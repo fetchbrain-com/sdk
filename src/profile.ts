@@ -115,7 +115,9 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 }
 
 function normalizeLabel(label: unknown): string {
-  const text = typeof label === "string" ? label : "";
+  const text = typeof label === "string" ? label
+    : typeof label === "number" || typeof label === "boolean" ? String(label)
+    : "";
   const trimmed = text.trim().slice(0, LABEL_MAX_CHARS);
   return trimmed.length > 0 ? trimmed : NO_LABEL;
 }
@@ -136,6 +138,10 @@ interface FieldAcc {
   filled: number;
   types: Map<string, number>;
 }
+interface RecordPath {
+  filled: boolean;
+  types: Map<string, number>;
+}
 interface LabelAcc {
   total: number;
   fields: Map<string, FieldAcc>;
@@ -145,7 +151,14 @@ export class ProfileAggregator {
   private accs = new Map<string, LabelAcc>();
   private shapeSigs = new Map<string, string>();
 
-  constructor(private opts: { maxFields: number; maxDepth: number; contracts?: Contracts }) {}
+  constructor(
+    private opts: {
+      maxFields: number;
+      maxDepth: number;
+      contracts?: Contracts;
+      logger?: { debug(message: string): void };
+    },
+  ) {}
 
   isEmpty(): boolean {
     return this.accs.size === 0;
@@ -160,12 +173,18 @@ export class ProfileAggregator {
       if (base === NO_LABEL) key = `${NO_LABEL}:${this.shapeSig(keys)}`;
       let acc = this.accs.get(key);
       if (!acc) {
-        if (this.accs.size >= MAX_LABELS) continue;
+        if (this.accs.size >= MAX_LABELS && !this.contractFor(key)) {
+          this.opts.logger?.debug(`profile label cap reached (${MAX_LABELS}); label dropped`);
+          continue;
+        }
         acc = { total: 0, fields: new Map() };
         this.accs.set(key, acc);
       }
       acc.total++;
-      for (const k of keys) this.visit(acc, key, k, record[k], 1);
+      // Each path counts at most once per record, so filled <= total.
+      const seen = new Map<string, RecordPath>();
+      for (const k of keys) this.visit(seen, k, record[k], 1);
+      for (const [name, rp] of seen) this.apply(acc, key, name, rp);
     }
   }
 
@@ -222,7 +241,7 @@ export class ProfileAggregator {
     return new Set([...(c?.required ?? []), ...Object.keys(c?.minFill ?? {})]);
   }
 
-  private stat(acc: LabelAcc, label: string, name: string, v: unknown): void {
+  private apply(acc: LabelAcc, label: string, name: string, rp: RecordPath): void {
     let f = acc.fields.get(name);
     if (!f) {
       // Bound memory against dynamic keys; contract fields are always kept.
@@ -230,28 +249,39 @@ export class ProfileAggregator {
       f = { filled: 0, types: new Map() };
       acc.fields.set(name, f);
     }
-    if (isFilled(v)) f.filled++;
-    const t = typeOf(v);
+    if (rp.filled) f.filled++;
+    const t = majorityType(rp.types);
     if (t) f.types.set(t, (f.types.get(t) ?? 0) + 1);
   }
 
-  private visit(acc: LabelAcc, label: string, path: string, v: unknown, depth: number): void {
+  private stat(seen: Map<string, RecordPath>, name: string, v: unknown): void {
+    let rp = seen.get(name);
+    if (!rp) {
+      rp = { filled: false, types: new Map() };
+      seen.set(name, rp);
+    }
+    if (isFilled(v)) rp.filled = true;
+    const t = typeOf(v);
+    if (t) rp.types.set(t, (rp.types.get(t) ?? 0) + 1);
+  }
+
+  private visit(seen: Map<string, RecordPath>, path: string, v: unknown, depth: number): void {
     if (Array.isArray(v)) {
       const name = `${path}[]`;
-      this.stat(acc, label, name, v);
+      this.stat(seen, name, v);
       if (depth >= this.opts.maxDepth) return;
       for (const el of v.slice(0, MAX_ARRAY_ELEMENTS)) {
         if (!isRecord(el)) continue;
         const keys = Object.keys(el).filter((k) => has(el, k));
         if (keys.length > MAX_OBJECT_KEYS) continue;
-        for (const k of keys) this.visit(acc, label, `${name}.${k}`, el[k], depth + 1);
+        for (const k of keys) this.visit(seen, `${name}.${k}`, el[k], depth + 1);
       }
       return;
     }
-    this.stat(acc, label, path, v);
+    this.stat(seen, path, v);
     if (!isRecord(v) || depth >= this.opts.maxDepth) return;
     const keys = Object.keys(v).filter((k) => has(v, k));
     if (keys.length > MAX_OBJECT_KEYS) return;
-    for (const k of keys) this.visit(acc, label, `${path}.${k}`, v[k], depth + 1);
+    for (const k of keys) this.visit(seen, `${path}.${k}`, v[k], depth + 1);
   }
 }

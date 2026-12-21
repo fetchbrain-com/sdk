@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { ProfileAggregator } from "../src/profile";
+import { ProfileAggregator, type Contracts } from "../src/profile";
 
-const mk = (contracts?: any) => new ProfileAggregator({ maxFields: 100, maxDepth: 3, contracts });
+const mk = (contracts?: Contracts) => new ProfileAggregator({ maxFields: 100, maxDepth: 3, contracts });
 const fields = (a: ProfileAggregator, label: string) => a.drain().profiles[label]?.fields;
 
 describe("ProfileAggregator", () => {
@@ -29,12 +29,49 @@ describe("ProfileAggregator", () => {
     expect(p.fields["images[].url"]).toEqual({ filled: 1, type: "string" });
   });
 
-  it("counts url fill per element", () => {
+  it("counts array-child paths once per record", () => {
+    const one = (rec: object) => {
+      const a = mk();
+      a.add("p", [rec as Record<string, unknown>]);
+      return a.drain().profiles["p"];
+    };
+    let p = one({ images: [{ url: "x" }, { url: "y" }] });
+    expect([p.total, p.fields["images[].url"].filled]).toEqual([1, 1]);
+    p = one({ images: [{ url: "x" }, {}] });
+    expect([p.total, p.fields["images[].url"].filled]).toEqual([1, 1]);
     const a = mk();
-    a.add("p", [{ images: [{ url: "x" }, {}] }]);
-    // the empty element has no url key: 1 filled of 2 elements
-    const f = fields(a, "p")!;
-    expect(f["images[].url"].filled).toBe(1);
+    a.add("p", [{ images: [{ url: "x" }] }, { images: [{}] }]);
+    p = a.drain().profiles["p"];
+    expect([p.total, p.fields["images[].url"].filled]).toEqual([2, 1]);
+  });
+
+  it("filled never exceeds total over a mixed batch", () => {
+    const a = mk();
+    a.add("p", [
+      { images: [{ url: "x" }, { url: "y" }, { url: "" }], tags: [{ t: 1 }, { t: 2 }] },
+      { images: [{}], tags: [] },
+      { images: [{ url: "z", n: { q: 1 } }, { n: { q: 2 } }] },
+    ]);
+    const p = a.drain().profiles["p"];
+    for (const f of Object.values(p.fields)) expect(f.filled).toBeLessThanOrEqual(p.total);
+  });
+
+  it("accepts number and boolean labels like the API", () => {
+    const a = mk();
+    a.add(5 as any, [{ a: 1 }]);
+    a.add(true as any, [{ a: 1 }]);
+    expect(Object.keys(a.drain().profiles).sort()).toEqual(["5", "true"]);
+  });
+
+  it("contract labels are exempt from the label cap; drops are logged", () => {
+    const logs: string[] = [];
+    const a = new ProfileAggregator({ maxFields: 100, maxDepth: 3, contracts: { vip: { required: ["a"] } }, logger: { debug: (m) => logs.push(m) } });
+    for (let i = 0; i < 55; i++) a.add(`l${i}`, [{ a: 1 }]);
+    a.add("vip", [{ a: 1 }]);
+    const labels = Object.keys(a.drain().profiles);
+    expect(labels).toContain("vip");
+    expect(labels).toHaveLength(51);
+    expect(logs.length).toBeGreaterThan(0);
   });
 
   it("isFilled matches the API: {} filled, empty array/blank string/null not", () => {
@@ -139,6 +176,12 @@ describe("contracts", () => {
     expect(a.drain().breaches).toEqual([
       { label: "p", field: "price", kind: "below_min_fill", fill: 0.5, min: 0.9 },
     ]);
+  });
+
+  it("contract fill never exceeds 1 with array children", () => {
+    const a = mk({ p: { minFill: { "images[].url": 2 } } });
+    a.add("p", items(20, () => ({ images: [{ url: "a" }, { url: "b" }] })));
+    expect(a.drain().breaches[0].fill).toBe(1);
   });
 
   it("no breach at or above min fill", () => {
