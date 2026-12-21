@@ -631,6 +631,8 @@ into your `failedRequestHandler` rather than disappearing silently.
 Reaching a limit doesn't stop your crawl. When the account's monthly
 recall limit is reached, recall pauses and pages are fetched normally; at the
 learning limit, learns pause and recall keeps working.
+Each new `run()` tries one learn first, so an upgrade or a top-up bought in the
+dashboard resumes learning without waiting for the billing period to renew.
 
 One case needs a retry: a request that skipped its fetch at enqueue time
 ([`preRecall`](#recall-at-enqueue-time-prerecall)) and whose recall is then

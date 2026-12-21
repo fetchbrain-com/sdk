@@ -323,7 +323,7 @@ describe("account caps", () => {
     await client.flushLearnBatch();
     expect(
       countWarn(
-        `FetchBrain learning limit reached for this billing period — learning is paused until ${RESETS_AT.slice(0, 10)} (UTC); recall keeps working.`,
+        `FetchBrain learning limit reached for this billing period — learning is paused until ${RESETS_AT.slice(0, 10)} (UTC) or until you upgrade or buy a top-up in the dashboard; recall keeps working.`,
       ),
     ).toBe(1);
     expect(listener.mock.calls.map((c) => c[0])).toEqual(["recall", "learn"]);

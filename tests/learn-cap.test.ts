@@ -80,6 +80,48 @@ describe("learn cap / learn 4xx handling", () => {
     vi.useRealTimers();
   });
 
+  it("the next run sends one learn despite the pause; success clears it (top-up)", async () => {
+    let capped = true;
+    const a = api(() =>
+      capped
+        ? new Response(capBody, { status: 403 })
+        : new Response(JSON.stringify({ status: "success", learned: 1 }), { status: 200 }),
+    );
+    const c = newClient();
+    c.beginRun();
+    await c.learn({ url: "https://p/1" }, {});
+    await c.learn({ url: "https://p/2" }, {});
+    expect(a.learnCalls()).toBe(1); // paused for the rest of the run
+    capped = false; // a top-up was bought
+    c.beginRun();
+    expect((await c.learn({ url: "https://p/3" }, {})).status).not.toBe("rejected");
+    expect(a.learnCalls()).toBe(2);
+    await c.learn({ url: "https://p/4" }, {});
+    expect(a.learnCalls()).toBe(3); // pause cleared
+    expect(c.quotaState()).toBe("ok");
+  });
+
+  it("the next run's one learn, refused again, re-arms the pause", async () => {
+    const a = api(() => new Response(capBody, { status: 403 }));
+    const c = newClient();
+    c.beginRun();
+    await c.learn({ url: "https://p/1" }, {});
+    c.beginRun();
+    await c.learn({ url: "https://p/2" }, {});
+    await c.learn({ url: "https://p/3" }, {});
+    await c.learn({ url: "https://p/4" }, {});
+    expect(a.learnCalls()).toBe(2); // one attempt for the new run, then paused again
+    expect(c.quotaState()).toBe("learn_cap");
+  });
+
+  it("the warning mentions buying a top-up", async () => {
+    api(() => new Response(capBody, { status: 403 }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const c = newClient();
+    await c.learn({ url: "https://p/1" }, {});
+    expect(warn.mock.calls.some((args) => args.join(" ").includes("buy a top-up in the dashboard"))).toBe(true);
+  });
+
   it("learn pause ends at details.resetsAt", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-03T10:00:00Z"));

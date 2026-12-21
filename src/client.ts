@@ -293,6 +293,12 @@ export class FetchBrainClient {
    */
   private learnPausedUntil = 0;
   /**
+   * Set at the start of a run while the learn cap pause is active: exactly one
+   * learn batch is let through (a top-up or upgrade may have raised the cap).
+   * Success clears the pause; a new refusal re-arms it to resetsAt.
+   */
+  private learnProbePending = false;
+  /**
    * Epoch ms until which queued learns are held after a learn rate limit (429).
    * New learns still queue; the batches are sent once the hold ends.
    */
@@ -442,6 +448,8 @@ export class FetchBrainClient {
     this.recallCapped = false;
     this.recallBudgetUntil = 0;
     this.learnBudgetUntil = 0;
+    // The learn cap can be raised mid-period (top-up, upgrade): try one learn.
+    this.learnProbePending = Date.now() < this.learnPausedUntil;
     this.recallBudgetWarned = false;
     this.learnBudgetWarned = false;
     this.learnRefusalsWarned.clear();
@@ -651,7 +659,7 @@ export class FetchBrainClient {
     }
     if (
       this.isKeyRejected() ||
-      Date.now() < this.learnPausedUntil ||
+      (Date.now() < this.learnPausedUntil && !this.learnProbePending) ||
       Date.now() < this.learnBudgetUntil ||
       this.circuitBreaker.isOpen()
     ) {
@@ -852,8 +860,13 @@ export class FetchBrainClient {
     // Entries arrive already extracted and size-checked by learn().
     if (entries.length === 0) return { status: "rejected", learned: 0 };
     // A limit reached after these were queued: the API would refuse them too.
-    if (Date.now() < this.learnPausedUntil || Date.now() < this.learnBudgetUntil) {
-      return { status: "rejected", learned: 0 };
+    if (Date.now() < this.learnBudgetUntil) return { status: "rejected", learned: 0 };
+    let probing = false;
+    if (Date.now() < this.learnPausedUntil) {
+      // Only the run-start probe may pass; every other batch waits for its verdict.
+      if (!this.learnProbePending) return { status: "rejected", learned: 0 };
+      this.learnProbePending = false;
+      probing = true;
     }
 
     const request: LearnRequest = { entries };
@@ -875,6 +888,12 @@ export class FetchBrainClient {
       const response = await this.sendLearnWithRetry(request);
 
       this.circuitBreaker.recordSuccess();
+      if (probing) {
+        // The cap was raised: learning resumes.
+        this.learnPausedUntil = 0;
+        this.learnCapWarnedUntil = 0;
+        this.logger.debug("Learning resumed: the learn limit allows learns again.");
+      }
       try {
         this.accumulateChanges(response);
       } catch (statsErr) {
@@ -915,8 +934,8 @@ export class FetchBrainClient {
             this.learnCapWarnedUntil = until;
             this.logger.warn(
               error.resetsAtMs !== undefined
-                ? `FetchBrain learning limit reached for this billing period — learning is paused until ${new Date(until).toISOString().slice(0, 10)} (UTC); recall keeps working.`
-                : "FetchBrain monthly learning limit reached — learning is paused until the 1st (UTC); recall keeps working.",
+                ? `FetchBrain learning limit reached for this billing period — learning is paused until ${new Date(until).toISOString().slice(0, 10)} (UTC) or until you upgrade or buy a top-up in the dashboard; recall keeps working.`
+                : "FetchBrain monthly learning limit reached — learning is paused until the 1st (UTC) or until you upgrade or buy a top-up in the dashboard; recall keeps working.",
             );
           }
         } else if (error.status === 429) {
