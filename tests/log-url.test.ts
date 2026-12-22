@@ -179,3 +179,25 @@ describe("logUrl", () => {
     expect(logUrl).not.toHaveBeenCalled();
   });
 });
+
+describe("unknown-page debug line names what happens", () => {
+  const unknownPage = async (cfg: Partial<FetchBrainConfig>) => {
+    (__mockQuery as any).mockResolvedValue({ known: false });
+    const enhanced = FetchBrain.enhance(createMockCrawler(vi.fn(async (ctx) => ctx.pushData({ title: "New" }))), { apiKey: "k", debug: true, ...cfg });
+    await enhanced.requestHandler({ request: { url: URL_A }, pushData: vi.fn() });
+    return printed(spies.debug).filter((l) => l.includes(URL_A));
+  };
+
+  it("says Learning when the page will be learned", async () => {
+    expect((await unknownPage({})).some((l) => l.includes("Learning"))).toBe(true);
+  });
+
+  it.each([["learning: false", { learning: false }], ["profileOnly", { profileOnly: true }]])(
+    "never says Learning with %s",
+    async (_name, cfg) => {
+      const lines = await unknownPage(cfg as Partial<FetchBrainConfig>);
+      expect(lines.some((l) => l.includes("Learning"))).toBe(false);
+      expect(lines.some((l) => l.includes("Running handler"))).toBe(true);
+    },
+  );
+});

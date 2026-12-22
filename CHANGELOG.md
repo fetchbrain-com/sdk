@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- With `learning: false` or `profileOnly`, the debug line for a page memory doesn't know says `Running handler [label]` instead of `Learning`, and the end-of-run "Flushing pending learn requests" line is not printed. Nothing was ever learned in these modes; only the wording was wrong.
+
 ## [0.18.1] - 2026-12-21
 
 ### Fixed

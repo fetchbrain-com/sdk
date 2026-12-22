@@ -1446,7 +1446,12 @@ export class FetchBrain {
             logger.debug(`Running handler [${handlerLabel || "default"}] with recalled data available${urlSuffix(shownUrl())}`);
           }
         } else if (config.debug) {
-          logger.debug(`Learning${urlSuffix(shownUrl())}`);
+          // With learning off (learning: false, profileOnly) nothing is learned: say so.
+          logger.debug(
+            config.learning === false
+              ? `Running handler [${handlerLabel || "default"}]${urlSuffix(shownUrl())}`
+              : `Learning${urlSuffix(shownUrl())}`,
+          );
         }
 
         // Intercept context.pushData to capture results for learning
@@ -1810,7 +1815,7 @@ export class FetchBrain {
           try {
             safeOnQuotaReached(client, undefined);
             // Flush pending learn requests before shutdown
-            logger.debug("Flushing pending learn requests on crawl complete");
+            if (config.learning !== false) logger.debug("Flushing pending learn requests on crawl complete");
             await client.flushLearnBatch();
             // Let each learn's result land in runStats before the summary prints.
             await Promise.allSettled([...pendingLearns]);
