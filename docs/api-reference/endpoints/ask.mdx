@@ -72,7 +72,7 @@ far, instead of looking up a single URL. Useful for cross-page questions like
 | `sources`         | array  | Matched memory entries, best match first                  |
 | `sources[].score` | number | Relevance score 0–1                                      |
 | `sources[].url`   | string | Source URL, when available                                |
-| `sources[].data`  | object | The remembered data FetchBrain returned for this source    |
+| `sources[].data`  | object | The remembered data for this source. Long pages are shortened (see below) |
 | `answer`          | string | Synthesized answer (present only when `answer: true`)     |
 | `status`          | string | `ok` or `unavailable`                                     |
 
@@ -122,4 +122,12 @@ print(result["sources"])
   `ask()` degrades gracefully like the rest of the SDK: if the API is
   unavailable, it returns `{ sources: [], status: "unavailable" }` instead of
   throwing.
+</Note>
+
+<Note>
+  Ask reads a shortened copy of long pages (over about 2,000 characters of
+  JSON). Short fields stay whole. Long text, and long lists inside a page, are
+  cut and end in `…`; a page that is itself a list keeps its first records. Ask
+  can't find or use the part that was cut. To get the full data for a page, use
+  [recall](/api-reference/endpoints/recall) with its URL.
 </Note>
