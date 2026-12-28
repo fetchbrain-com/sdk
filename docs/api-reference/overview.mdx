@@ -107,6 +107,7 @@ All errors return JSON with `error`, `code`, and an optional `details`:
 | `UNAUTHORIZED`   | 401         | Invalid or missing API key                                    |
 | `FORBIDDEN`      | 403         | Not allowed (e.g. tier limit; `details.code` may be `HARD_CAP_EXCEEDED` or `LEARN_CAP_EXCEEDED`) |
 | `BAD_REQUEST`    | 400         | Invalid request parameters                                    |
+| `ENTRY_TOO_LARGE` | 413        | Every entry in a learn request is over the size limit         |
 | `RATE_LIMITED`   | 429         | Too many requests (abuse protection)                          |
 | `NOT_FOUND`      | 404         | Endpoint not found                                            |
 | `INTERNAL_ERROR` | 500         | Internal server error                                         |

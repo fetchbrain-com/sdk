@@ -1,0 +1,5 @@
+docs/api-reference/authentication.mdx:curl-auth-header:36
+docs/api-reference/endpoints/ask.mdx:curl-auth-header:83
+docs/api-reference/endpoints/learn.mdx:curl-auth-header:125
+docs/api-reference/endpoints/recall.mdx:curl-auth-header:128
+docs/api-reference/endpoints/stats.mdx:curl-auth-header:59

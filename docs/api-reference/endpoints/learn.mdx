@@ -64,11 +64,18 @@ each is stored separately. When `uniqueKey` is omitted it defaults to the URL.
 <ParamField body="entries[].request" type="object" required>
   The raw request. Must include a non-empty `url`. Optional: `method` (default
   `GET`), `uniqueKey`, `body`, `headers`, `userData`, `label`. Only `method`,
-  `url`, and `uniqueKey` affect identity.
+  `url`, and `uniqueKey` affect identity. A `url` can be up to **8 KB** (UTF-8 bytes).
 </ParamField>
 
 <ParamField body="entries[].data" type="object" required>
-  The scraped data to teach the brain. Maximum **100 KB** per entry.
+  The scraped data to teach the brain: an object, or a non-empty array of
+  objects for a page with several records. Maximum **50 KB** per entry on paid
+  plans and **20 KB** on the free plan (UTF-8 bytes of its JSON).
+</ParamField>
+
+<ParamField body="build" type="string">
+  Optional build id, up to **256** characters. Data learned with a build id is
+  known only to recalls that send the same one.
 </ParamField>
 
 ## Response
@@ -100,6 +107,10 @@ reports `partial` with an `errors` array:
 | `learned` | number | How many entries were stored                                     |
 | `status`  | string | `success`, `partial` (some invalid), or `rejected`               |
 | `errors`  | array  | Per-entry validation messages (present only when `partial`)      |
+| `rejected` | array | Entries left out because their URL or data is over the size limit: `{ index, code: "ENTRY_TOO_LARGE" }` |
+
+If every entry is over a size limit, nothing is learned and the request returns
+`413` with the code `ENTRY_TOO_LARGE`.
 
 <Note>
   Learning is free, but every plan has a monthly learn cap. When it is reached

@@ -849,6 +849,10 @@ requests skipped, late recalls and bypassed pages, per request label how many
 pages were scraped, came back empty or failed, and your build id only when
 `refreshOnRebuild` is on. It contains no URLs and no scraped data.
 
+An account can store this many run reports per day (UTC): 200 on Free, 2,500 on
+Pro, 10,000 on Business and 20,000 on Scale. Reports past that are not stored;
+the crawl, recall and learning are not affected.
+
 | Field | Meaning |
 | --- | --- |
 | `status` | how the run ended: `succeeded`, `failed` (`run()` threw), `aborted` or `migrated` (see below) |
