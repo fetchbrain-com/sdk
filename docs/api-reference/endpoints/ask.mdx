@@ -125,9 +125,12 @@ print(result["sources"])
 </Note>
 
 <Note>
-  Ask reads a shortened copy of long pages (over about 2,000 characters of
-  JSON). Short fields stay whole. Long text, and long lists inside a page, are
-  cut and end in `…`; a page that is itself a list keeps its first records. Ask
-  can't find or use the part that was cut. To get the full data for a page, use
-  [recall](/docs/api-reference/endpoints/recall) with its URL.
+  Long pages (over about 2,000 characters of JSON) are shortened. Short fields
+  stay whole. Long text and long lists are cut to the parts that share words
+  with your question, plus the start, and `…` marks what was left out. A page
+  that is itself a list keeps whole records, without marks. The same page can
+  therefore return different `data` for different questions. Ask can still miss
+  a page when only a part deep inside it matches your question. To get the full
+  data for a page, use [recall](/docs/api-reference/endpoints/recall) with its
+  URL.
 </Note>
