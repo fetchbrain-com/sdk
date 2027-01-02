@@ -443,8 +443,8 @@ console.log(res.sources);  // scored sources
 
 Pick the model that writes the answer with `model` — the default is Gemma 4
 26B (`"gemma-4-26b"`, 1 Ask credit, on every plan). Larger models use more
-Ask credits per answer — `"llama-3.3-70b"` uses 2 on every plan; `"qwen3.8-27b"`
-(3) and `"glm-5.3"` (5) need a paid plan — and `"byok"` answers with your own
+Ask credits per answer — `"llama-3.3-70b"` uses 3 on every plan; `"qwen3.8-27b"`
+(3) and `"glm-5.3"` (7) need a paid plan — and `"byok"` answers with your own
 linked provider model (configured in the dashboard, billed to your provider,
 1 Ask credit). The dashboard's model picker shows each model's credits.
 
